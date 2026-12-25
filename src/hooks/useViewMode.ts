@@ -1,12 +1,12 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
-import { subscribeMediaQuery } from "@/utils/mediaQuery";
+import { MOBILE_VIEWPORT_QUERY, subscribeMediaQuery } from "@/utils/mediaQuery";
 import { isNodeViewMode, type NodeViewMode } from "@/utils/themeSettings";
 
 // Legacy keys retained so session view-mode overrides survive the rename.
 const DESKTOP_OVERRIDE_KEY = "komaritheme:node-view-mode-session:desktop";
 const MOBILE_OVERRIDE_KEY = "komaritheme:node-view-mode-session:mobile";
-export const MOBILE_VIEW_MODE_QUERY = "(max-width: 720px)";
+export const MOBILE_VIEW_MODE_QUERY = MOBILE_VIEWPORT_QUERY;
 // 快捷切换按钮的循环顺序：大卡 → 小卡 → 迷你 → 列表 → 大卡……
 const VIEW_MODE_CYCLE: readonly NodeViewMode[] = ["large", "compact", "mini", "list"];
 // 列表档天生不适合窄屏,仅桌面可用:移动端从循环里剔除,且默认值解析成 list 时兜底回 compact。
@@ -69,7 +69,7 @@ function clearOverride(key: string) {
 
 function getMediaQuery() {
   if (typeof window === "undefined" || !window.matchMedia) return null;
-  mediaQuery ??= window.matchMedia(MOBILE_VIEW_MODE_QUERY);
+  mediaQuery ??= window.matchMedia(MOBILE_VIEWPORT_QUERY);
   return mediaQuery;
 }
 
@@ -135,8 +135,9 @@ function clearMediaSubscription() {
   subscribedMediaQuery = null;
 }
 
-// 跨标签页同步 override。整个模块只注册一次（在第一个订阅者时），而不是每个 hook
-// 实例都注册——所有消费者共享同一份全局状态，否则 N 个组件会装 N 个一样的 listener。
+// override 存 sessionStorage(按标签页隔离),storage 事件只覆盖共享同一 session 的
+// window.open/iframe 场景,普通独立标签页之间不同步。整个模块只注册一次(在第一个
+// 订阅者时),所有消费者共享同一份全局状态,否则 N 个组件会装 N 个一样的 listener。
 const handleStorage = (event: StorageEvent) => {
   if (event.key === DESKTOP_OVERRIDE_KEY || event.key === MOBILE_OVERRIDE_KEY) {
     refreshSnapshot();

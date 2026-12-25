@@ -1,7 +1,17 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
+import { RefreshCw } from "lucide-react";
 import { useNodeMeta, useNodeMetrics } from "@/hooks/useNode";
+import { useMinuteClock } from "@/hooks/useClock";
+import { useTodayTrafficStats } from "@/hooks/useTodayTrafficStats";
 import { InstanceSwitcher } from "./InstanceSwitcher";
-import { formatBytes, formatUptimeDays } from "@/utils/format";
+import {
+  formatTodayPeakValue,
+  formatTodayTrafficValue,
+} from "./instanceTodayTrafficFormat";
+import {
+  formatBytes,
+  formatUptimeDays,
+} from "@/utils/format";
 import { resolveTrafficUsage } from "@/utils/traffic";
 import { InstancePanel } from "./InstancePanel";
 
@@ -19,8 +29,11 @@ export function InstanceDetails({
   uuid: string;
   onNodeReady?: () => (() => void) | void;
 }) {
+  const now = useMinuteClock();
   const meta = useNodeMeta(uuid);
   const metrics = useNodeMetrics(uuid);
+  const trafficQuery = useTodayTrafficStats([uuid], now, "summary");
+  const todayStat = trafficQuery.data?.rows.find((row) => row.uuid === uuid);
   const isReady = Boolean(meta && metrics);
 
   useEffect(() => {
@@ -30,7 +43,9 @@ export function InstanceDetails({
 
   if (!meta || !metrics) return null;
 
-  const isOnline = metrics.online;
+  const isOnline = metrics.online === true;
+  const isOffline = metrics.online === false;
+  const statusLabel = isOnline ? "在线" : isOffline ? "离线" : "状态未知";
   const uptime = formatUptimeDays(metrics.uptime);
   // 按 traffic_limit_type (max/sum/up/down/min) 归并上下行，和卡片、后端保持一致——
   // 对非 "sum" 节点直接把上下行相加是错的。
@@ -50,13 +65,15 @@ export function InstanceDetails({
       title={panelTitle}
       titleAction={<InstanceSwitcher currentUuid={uuid} />}
       description={
-        isOnline ? undefined : "节点当前离线，以下展示最近一次上报的缓存数据。"
+        isOffline
+          ? "节点当前离线，实时运行指标已清零，保留累计流量与历史记录。"
+          : undefined
       }
     >
       <div className="instance-info-groups">
         <div className="instance-info-group">
           <div className="instance-info-group-title">系统</div>
-          <InfoRow label="状态" value={isOnline ? "在线" : "离线"} />
+          <InfoRow label="状态" value={statusLabel} />
           <InfoRow
             label="CPU"
             value={`${meta.cpu_name || "—"}${meta.cpu_cores > 0 ? ` (x${meta.cpu_cores})` : ""}`}
@@ -92,27 +109,59 @@ export function InstanceDetails({
         <div className="instance-info-group">
           <div className="instance-info-group-title">网络</div>
           <InfoRow
-            label={isOnline ? "实时网络" : "缓存网络"}
+            label="实时网络"
             value={`↑ ${formatBytes(metrics.netUp)}/s · ↓ ${formatBytes(metrics.netDown)}/s`}
           />
-          <InfoRow label={isOnline ? "最近更新" : "最后上报"} value={lastUpdated} />
+          <InfoRow label={isOffline ? "最后上报" : "最近更新"} value={lastUpdated} />
+          <InfoRow
+            label="今日流量"
+            value={
+              <span className="instance-info-inline-value">
+                <span>
+                  {formatTodayTrafficValue(
+                    todayStat,
+                    trafficQuery.isPending,
+                    trafficQuery.isError,
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className={`instance-info-refresh${trafficQuery.isFetching ? " is-spinning" : ""}`}
+                  onClick={() => void trafficQuery.refetch()}
+                  disabled={trafficQuery.isFetching}
+                  aria-busy={trafficQuery.isFetching}
+                  aria-label="刷新今日流量"
+                  title="刷新今日流量"
+                >
+                  <RefreshCw size={13} strokeWidth={2.2} />
+                </button>
+              </span>
+            }
+          />
+          <InfoRow
+            label="峰值速度"
+            value={formatTodayPeakValue(todayStat, trafficQuery.isPending)}
+          />
           <div className="instance-info-item is-stack">
             <span className="instance-info-label">总流量</span>
             <div className="instance-info-traffic">
               <span className="instance-info-value">{`↑ ${formatBytes(metrics.trafficUp)} · ↓ ${formatBytes(metrics.trafficDown)}`}</span>
-              {meta.traffic_limit > 0 && (
-                <>
-                  <div className="instance-progress-track" aria-hidden>
-                    <span
-                      className="instance-progress-fill"
-                      style={{ width: `${trafficUsage.fraction * 100}%` }}
-                    />
-                  </div>
-                  <span className="instance-info-note">
-                    {`${formatBytes(trafficUsage.used)} / ${formatBytes(meta.traffic_limit)}`}
-                  </span>
-                </>
-              )}
+              <div
+                className={`instance-progress-track${trafficUsage.unlimited ? " is-unlimited" : ""}`}
+                aria-hidden
+              >
+                {!trafficUsage.unlimited && (
+                  <span
+                    className="instance-progress-fill"
+                    style={{ width: `${trafficUsage.fraction * 100}%` }}
+                  />
+                )}
+              </div>
+              <span className="instance-info-note">
+                {trafficUsage.unlimited
+                  ? `${formatBytes(trafficUsage.used)} / ∞`
+                  : `${formatBytes(trafficUsage.used)} / ${formatBytes(trafficUsage.limit)}`}
+              </span>
             </div>
           </div>
         </div>
@@ -126,7 +175,7 @@ function InfoRow({
   value,
 }: {
   label: string;
-  value: string;
+  value: ReactNode;
 }) {
   return (
     <div className="instance-info-item">

@@ -5,14 +5,18 @@ import "uplot/dist/uPlot.min.css";
 import { InstanceDetails } from "@/components/instance/InstanceDetails";
 import { PingChart } from "@/components/instance/PingChart";
 import { LoadChart } from "@/components/instance/LoadChart";
+import { IpInfoPanel } from "@/components/instance/IpInfoPanel";
 import { Spinner } from "@/components/ui/Spinner";
 import {
   buildLoadTimeRangeOptions,
   buildPingTimeRangeOptions,
 } from "@/components/instance/chartShared";
 import { usePublicConfig } from "@/hooks/usePublicConfig";
-import { useNodeMeta, useNodeStoreStatus } from "@/hooks/useNode";
+import { useAuth } from "@/hooks/useAuth";
+import { useNodeStoreStatus } from "@/hooks/useNode";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
+import { useVisibleNodes } from "@/hooks/useVisibleNodes";
+import { useIpInfo } from "@/hooks/useIpInfo";
 
 const DEFAULT_PING_HOURS = 4;
 type TimeRangeOption = ReturnType<typeof buildLoadTimeRangeOptions>[number];
@@ -46,10 +50,16 @@ function RangeSelector({
 export function Instance() {
   const { uuid } = useParams<{ uuid: string }>();
   const { data: config } = usePublicConfig();
+  const { data: me, isPending: authPending } = useAuth();
   const themeSettings = useThemeSettings();
-  const meta = useNodeMeta(uuid ?? "");
+  const visibleNodes = useVisibleNodes();
+  const meta = useMemo(
+    () => (uuid ? visibleNodes.find((node) => node.uuid === uuid) : undefined),
+    [uuid, visibleNodes],
+  );
   const storeStatus = useNodeStoreStatus(Boolean(uuid));
-  const [chartType, setChartType] = useState<"load" | "ping">("load");
+  const visibilityReady = themeSettings.isReady && !authPending;
+  const [chartType, setChartType] = useState<"load" | "ping" | "ip">("load");
   const [loadHours, setLoadHours] = useState(0);
   const [pingHours, setPingHours] = useState(DEFAULT_PING_HOURS);
   const chartControlsRef = useRef<HTMLDivElement | null>(null);
@@ -68,6 +78,14 @@ export function Instance() {
     [config?.ping_record_preserve_time, metricRetentionHours],
   );
   const showPingChart = themeSettings.isReady && themeSettings.showPingChart;
+  const ipInfoEnabled = visibilityReady && Boolean(meta) && me?.logged_in === true;
+  const ipInfo = useIpInfo(
+    uuid ?? "",
+    meta?.ipv4,
+    meta?.ipv6,
+    meta?.region,
+    ipInfoEnabled,
+  );
 
   const alignCharts = useCallback(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -102,11 +120,19 @@ export function Instance() {
     }
   }, [chartType, showPingChart]);
 
+  useEffect(() => {
+    if (!ipInfo.available && chartType === "ip") {
+      setChartType("load");
+    }
+  }, [chartType, ipInfo.available]);
+
   if (!uuid) return null;
 
-  if (!meta) {
-    const message = storeStatus.hydrated
-      ? "找不到这个实例，它可能已被删除或链接无效。"
+  // 主题配置未就绪前不得提前渲染详情或拉取历史数据，避免 hiddenNodes 列表加载前泄露隐藏节点。
+  if (!themeSettings.isReady || !meta) {
+    const readyToResolveMissing = visibilityReady && storeStatus.hydrated;
+    const message = readyToResolveMissing
+      ? "找不到这个实例，它可能已被删除、隐藏或链接无效。"
       : storeStatus.nodeInfoError
         ? "节点列表加载失败，系统正在自动重试。"
         : null;
@@ -120,7 +146,7 @@ export function Instance() {
           {message ? (
             <>
               <div className="text-[15px] font-semibold text-[var(--text-primary)]">
-                {storeStatus.hydrated ? "实例不存在" : "暂时无法加载实例"}
+                {readyToResolveMissing ? "实例不存在" : "暂时无法加载实例"}
               </div>
               <p className="text-[13px] text-[var(--text-secondary)]">{message}</p>
             </>
@@ -166,10 +192,21 @@ export function Instance() {
               Ping
             </button>
           )}
+          {ipInfo.available && (
+            <button
+              type="button"
+              data-active={chartType === "ip" ? "true" : "false"}
+              aria-pressed={chartType === "ip"}
+              onClick={() => {
+                startTransition(() => setChartType("ip"));
+              }}
+            >
+              IP 信息
+            </button>
+          )}
         </div>
         {chartType === "load" && (
           <RangeSelector
-            key={`${chartType}-ranges`}
             ranges={loadRanges}
             value={loadHours}
             onChange={(value) => startTransition(() => setLoadHours(value))}
@@ -177,7 +214,6 @@ export function Instance() {
         )}
         {chartType === "ping" && showPingChart && (
           <RangeSelector
-            key={`${chartType}-ranges`}
             ranges={pingRanges}
             value={pingHours}
             onChange={(value) => startTransition(() => setPingHours(value))}
@@ -203,6 +239,15 @@ export function Instance() {
               hours={pingHours}
               active={chartType === "ping"}
             />
+          ) : null}
+        </div>
+        <div
+          className="instance-chart-view"
+          hidden={chartType !== "ip"}
+          aria-hidden={chartType !== "ip"}
+        >
+          {chartType === "ip" && ipInfo.available ? (
+            <IpInfoPanel key={uuid} lookups={ipInfo.lookups} />
           ) : null}
         </div>
       </div>

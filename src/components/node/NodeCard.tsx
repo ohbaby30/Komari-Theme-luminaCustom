@@ -13,7 +13,6 @@ import {
   Calendar,
   RefreshCw,
   CircleDollarSign,
-  Database,
   Network,
 } from "lucide-react";
 import { useNodeCardModel } from "@/hooks/useNodeCardModel";
@@ -31,6 +30,11 @@ import { MetricBar } from "./MetricBar";
 import { LatencyBars } from "./LatencyBars";
 import { QualityBars } from "./QualityBars";
 import { CanvasStrip, mixSrgbTowardWhite, safeCanvasColor } from "./CanvasStrip";
+import { NodeTodayTrafficPopover } from "./NodeTodayTrafficPopover";
+import { MerchantLinkAction } from "./MerchantLinkAction";
+import { TrafficQuotaLabel } from "./TrafficQuotaLabel";
+import type { TrafficResetDisplay } from "@/utils/trafficReset";
+import type { NodeMerchantLink } from "@/utils/merchantLinks";
 import {
   joinTagTitle,
   nodeDetailLinkLabels,
@@ -50,8 +54,12 @@ type DisplayTag = { label: string; color: string };
 
 export const NodeCard = memo(function NodeCard({
   uuid,
+  showTodayTraffic = true,
+  showCosts = true,
 }: {
   uuid: string;
+  showTodayTraffic?: boolean;
+  showCosts?: boolean;
 }) {
   const { resolvedAppearance } = usePreferences();
   // 自定义配色改动时 version 自增，拼进 redrawKey 让 canvas 进度条即时重画（含离线静态卡）。
@@ -59,16 +67,6 @@ export const NodeCard = memo(function NodeCard({
   const redrawKey = `${resolvedAppearance}:${colorsVersion}`;
   const themeSettings = useThemeSettings();
   const model = useNodeCardModel(uuid, { includeMultiPing: true });
-  const [hoveredLatencyIndex, setHoveredLatencyIndex] = useState<number | null>(null);
-  const [hoveredLossIndex, setHoveredLossIndex] = useState<number | null>(null);
-  const handleLatencyHover = useCallback((index: number | null) => {
-    setHoveredLatencyIndex(index);
-    if (index != null) setHoveredLossIndex(null);
-  }, []);
-  const handleLossHover = useCallback((index: number | null) => {
-    setHoveredLossIndex(index);
-    if (index != null) setHoveredLatencyIndex(null);
-  }, []);
 
   if (!model.node) {
     return (
@@ -83,6 +81,7 @@ export const NodeCard = memo(function NodeCard({
   const {
     node,
     traffic,
+    trafficReset,
     trafficTrend,
     ping,
     pingBuckets,
@@ -98,19 +97,30 @@ export const NodeCard = memo(function NodeCard({
     loadFraction,
     upRate,
     downRate,
-    hasHomepagePingBinding,
+    hasRealHomepagePingBinding,
+    shouldRenderPingBars,
+    pingLoading,
+    pingError,
     isOnline,
     isOffline,
     osName,
   } = model;
   const showConnections = themeSettings.isReady && themeSettings.showConnections;
+  const showMerchantLink = themeSettings.isReady && themeSettings.showMerchantLinks;
 
   return (
     <article
       className={clsx("server-card", isOffline && "is-offline")}
     >
       <div className="server-card-content">
-        <NodeCardHeader node={node} subtitle={subtitle} osName={osName} />
+        <NodeCardHeader
+          node={node}
+          subtitle={subtitle}
+          osName={osName}
+          showMerchantLink={showMerchantLink}
+          merchantLink={themeSettings.nodeMerchantLinks[node.uuid]}
+          showTodayTraffic={showTodayTraffic}
+        />
 
         <div className="server-card-stack">
           <NodeMetricSection
@@ -133,10 +143,11 @@ export const NodeCard = memo(function NodeCard({
             remainingLabel={traffic.remainingLabel}
             detail={traffic.detail}
             typeLabel={traffic.typeLabel}
+            reset={trafficReset}
           />
 
           {showConnections && (
-            <div className="card-metric-section card-metric-divided server-card-meta-grid">
+            <div className="card-metric-section server-card-meta-grid">
               <FooterStat
                 icon={<Network size={13} strokeWidth={2} />}
                 label="TCP 连接"
@@ -156,20 +167,19 @@ export const NodeCard = memo(function NodeCard({
             <MultiPingStatus
               lines={homepagePingLines}
               density="large"
-              className="card-metric-section card-metric-divided"
+              className="card-metric-section"
             />
           ) : (
             <NodeHealthSection
               ping={ping}
               pingBuckets={pingBuckets}
               redrawKey={redrawKey}
-              hasHomepagePingBinding={hasHomepagePingBinding}
+              hasRealHomepagePingBinding={hasRealHomepagePingBinding}
+              shouldRenderPingBars={shouldRenderPingBars}
+              pingLoading={pingLoading}
+              pingError={pingError}
               latencyColor={latencyColor}
               lossColor={lossColor}
-              hoveredLatencyIndex={hoveredLatencyIndex}
-              hoveredLossIndex={hoveredLossIndex}
-              onLatencyHover={handleLatencyHover}
-              onLossHover={handleLossHover}
             />
           )}
         </div>
@@ -179,7 +189,7 @@ export const NodeCard = memo(function NodeCard({
           expireColor={expireColor}
           uptime={uptime}
           footerTags={footerTags}
-          renewalPrice={renewalPrice}
+          renewalPrice={showCosts ? renewalPrice : null}
         />
       </div>
     </article>
@@ -190,10 +200,16 @@ function NodeCardHeader({
   node,
   subtitle,
   osName,
+  showMerchantLink,
+  merchantLink,
+  showTodayTraffic,
 }: {
   node: NodeCardNode;
   subtitle: string;
   osName: string;
+  showMerchantLink: boolean;
+  merchantLink?: NodeMerchantLink;
+  showTodayTraffic: boolean;
 }) {
   const detailLabels = nodeDetailLinkLabels(node.name, osName);
   return (
@@ -217,14 +233,23 @@ function NodeCardHeader({
           </div>
         )}
       </div>
-      <Link
-        to={`/instance/${encodeURIComponent(node.uuid)}`}
-        className="server-card-detail-link"
-        title={detailLabels.title}
-        aria-label={detailLabels.ariaLabel}
-      >
-        <OsLogo value={node.os} size={15} />
-      </Link>
+      <div className="server-card-actions">
+        {showMerchantLink && (
+          <MerchantLinkAction
+            link={merchantLink}
+            className="server-card-detail-link"
+          />
+        )}
+        {showTodayTraffic && <NodeTodayTrafficPopover uuid={node.uuid} />}
+        <Link
+          to={`/instance/${encodeURIComponent(node.uuid)}`}
+          className="server-card-detail-link"
+          title={detailLabels.title}
+          aria-label={detailLabels.ariaLabel}
+        >
+          <OsLogo value={node.os} size={15} />
+        </Link>
+      </div>
     </header>
   );
 }
@@ -363,11 +388,13 @@ const NodeTrafficQuota = memo(function NodeTrafficQuota({
   remainingLabel,
   detail,
   typeLabel,
+  reset,
 }: {
   litCount: number;
   remainingLabel: string;
   detail: string;
   typeLabel: string;
+  reset: TrafficResetDisplay | null;
 }) {
   return (
     <div
@@ -375,11 +402,7 @@ const NodeTrafficQuota = memo(function NodeTrafficQuota({
       title={`流量阈值 · ${typeLabel}`}
     >
       <div className="traffic-quota-head">
-        <span className="traffic-quota-label">
-          <Database size={13} strokeWidth={2} />
-          <span>剩余流量</span>
-          <strong className="traffic-quota-remain">{remainingLabel}</strong>
-        </span>
+        <TrafficQuotaLabel remainingLabel={remainingLabel} reset={reset} />
         <span className="traffic-quota-usage">{detail}</span>
       </div>
       <div className="traffic-quota-track" aria-hidden>
@@ -400,32 +423,44 @@ const NodeTrafficQuota = memo(function NodeTrafficQuota({
 });
 
 // memo:父卡片每 ~1s 指标 tick 重渲染时,这里每个 prop 都是引用稳定的 —— ping 数据
-// ~60s 才刷新一次,hover 状态只在指针交互时变,onHover 是稳定的 setState 引用 ——
-// 所以 latency/loss 柱子这棵子树能跳过每个 tick 的工作。
+// ~60s 才刷新一次 —— 所以 latency/loss 柱子这棵子树能跳过每个 tick 的工作。
+// hover 状态收在本段内(两图互斥),悬停时不再重渲整张卡。
 const NodeHealthSection = memo(function NodeHealthSection({
   ping,
   pingBuckets,
   redrawKey,
-  hasHomepagePingBinding,
+  hasRealHomepagePingBinding,
+  shouldRenderPingBars,
+  pingLoading,
+  pingError,
   latencyColor,
   lossColor,
-  hoveredLatencyIndex,
-  hoveredLossIndex,
-  onLatencyHover,
-  onLossHover,
 }: {
   ping: PingOverviewItem;
   pingBuckets: PingOverviewBucket[];
   redrawKey: string;
-  hasHomepagePingBinding: boolean;
+  hasRealHomepagePingBinding: boolean;
+  shouldRenderPingBars: boolean;
+  pingLoading: boolean;
+  pingError: boolean;
   latencyColor: string;
   lossColor: string;
-  hoveredLatencyIndex: number | null;
-  hoveredLossIndex: number | null;
-  onLatencyHover: (index: number | null) => void;
-  onLossHover: (index: number | null) => void;
 }) {
-  const { title: emptyTitle, text: emptyText } = pingEmptyLabels(hasHomepagePingBinding);
+  const [hoveredLatencyIndex, setHoveredLatencyIndex] = useState<number | null>(null);
+  const [hoveredLossIndex, setHoveredLossIndex] = useState<number | null>(null);
+  const onLatencyHover = useCallback((index: number | null) => {
+    setHoveredLatencyIndex(index);
+    if (index != null) setHoveredLossIndex(null);
+  }, []);
+  const onLossHover = useCallback((index: number | null) => {
+    setHoveredLossIndex(index);
+    if (index != null) setHoveredLatencyIndex(null);
+  }, []);
+  const { title: emptyTitle, text: emptyText } = pingEmptyLabels(
+    hasRealHomepagePingBinding,
+    pingLoading,
+    pingError,
+  );
   const hoveredLatencyBucket =
     hoveredLatencyIndex == null ? null : (pingBuckets[hoveredLatencyIndex] ?? null);
   const hoveredLossBucket =
@@ -438,14 +473,22 @@ const NodeHealthSection = memo(function NodeHealthSection({
     : null;
 
   return (
-    <div className="card-metric-section card-metric-divided server-health-grid">
+    <div className="card-metric-section server-health-grid">
       <div className="server-health-block">
         <div className="server-health-head">
           <div className="server-health-label">
             <Clock3 size={13} strokeWidth={2} />
             <span>延迟</span>
           </div>
-          <span className="server-health-value tabular" style={{ color: latencyColor }}>
+          <span
+            className="server-health-value tabular"
+            style={{ color: latencyColor }}
+            title={
+              pingError && ping.lastValue != null
+                ? "首页 Ping 刷新失败，显示上次数据"
+                : undefined
+            }
+          >
             {ping.lastValue != null ? (
               <>
                 {Math.round(ping.lastValue)}
@@ -459,9 +502,8 @@ const NodeHealthSection = memo(function NodeHealthSection({
           </span>
         </div>
         <div className="server-health-chart-wrap">
-          {hasHomepagePingBinding ? (
+          {shouldRenderPingBars ? (
             <LatencyBars
-              max={ping.max}
               buckets={pingBuckets}
               redrawKey={redrawKey}
               onHoverIndex={onLatencyHover}
@@ -482,7 +524,15 @@ const NodeHealthSection = memo(function NodeHealthSection({
             <Unplug size={13} strokeWidth={2} />
             <span>丢包率</span>
           </div>
-          <span className="server-health-value tabular" style={{ color: lossColor }}>
+          <span
+            className="server-health-value tabular"
+            style={{ color: lossColor }}
+            title={
+              pingError && ping.loss != null
+                ? "首页 Ping 刷新失败，显示上次数据"
+                : undefined
+            }
+          >
             {ping.loss != null ? (
               <>
                 {ping.loss.toFixed(1)}
@@ -496,7 +546,7 @@ const NodeHealthSection = memo(function NodeHealthSection({
           </span>
         </div>
         <div className="server-health-chart-wrap">
-          {hasHomepagePingBinding ? (
+          {shouldRenderPingBars ? (
             <QualityBars
               buckets={pingBuckets}
               redrawKey={redrawKey}
@@ -541,6 +591,49 @@ function FooterPriceChip({ renewalPrice, titled }: { renewalPrice: string; title
       {renewalPrice}
     </span>
   );
+}
+
+const observedFooterRows = new Map<Element, () => void>();
+const fallbackFooterResizeListeners = new Set<() => void>();
+let sharedFooterResizeObserver: ResizeObserver | null = null;
+let fallbackFooterResizeListening = false;
+
+function notifyFallbackFooterResizeListeners() {
+  for (const listener of fallbackFooterResizeListeners) listener();
+}
+
+// 所有 NodeCard 共用一个 ResizeObserver，避免每张卡片各自创建 observer 实例。
+function subscribeFooterRowResize(element: HTMLElement, listener: () => void) {
+  if (typeof ResizeObserver !== "undefined") {
+    sharedFooterResizeObserver ??= new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        observedFooterRows.get(entry.target)?.();
+      }
+    });
+    observedFooterRows.set(element, listener);
+    sharedFooterResizeObserver.observe(element);
+    return () => {
+      observedFooterRows.delete(element);
+      sharedFooterResizeObserver?.unobserve(element);
+      if (observedFooterRows.size === 0) {
+        sharedFooterResizeObserver?.disconnect();
+        sharedFooterResizeObserver = null;
+      }
+    };
+  }
+
+  fallbackFooterResizeListeners.add(listener);
+  if (!fallbackFooterResizeListening) {
+    fallbackFooterResizeListening = true;
+    window.addEventListener("resize", notifyFallbackFooterResizeListeners);
+  }
+  return () => {
+    fallbackFooterResizeListeners.delete(listener);
+    if (fallbackFooterResizeListeners.size === 0 && fallbackFooterResizeListening) {
+      fallbackFooterResizeListening = false;
+      window.removeEventListener("resize", notifyFallbackFooterResizeListeners);
+    }
+  };
 }
 
 function NodeCardFooter({
@@ -600,13 +693,7 @@ function NodeCardFooter({
     updateVisibleTags();
 
     let cancelled = false;
-    const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateVisibleTags);
-    if (observer) {
-      observer.observe(row);
-    } else {
-      window.addEventListener("resize", updateVisibleTags);
-    }
+    const unsubscribeResize = subscribeFooterRowResize(row, updateVisibleTags);
     // 字体替换会在首次绘制后改变 tag 宽度;字体就绪后重新测量一次,
     // 但若卡片在 promise resolve 前已卸载则跳过。
     document.fonts?.ready.then(() => {
@@ -615,8 +702,7 @@ function NodeCardFooter({
 
     return () => {
       cancelled = true;
-      observer?.disconnect();
-      if (!observer) window.removeEventListener("resize", updateVisibleTags);
+      unsubscribeResize();
     };
   }, [footerTags, renewalPrice]);
 

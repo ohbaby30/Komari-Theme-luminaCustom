@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  createHomepageMultiPingTaskOverride,
+  normalizeHomepageMultiPingNodeTaskIds,
   normalizeHomepageMultiPingTaskIds,
   invertHomepagePingTaskBindings,
+  hasHomepagePingTaskBinding,
   normalizeHomepagePingTaskBindings,
+  patchHomepageMultiPingTaskOverride,
   resolveHomepagePingSelections,
-  resolveHomepagePingTaskIdsByClient,
+  resolveHomepageMultiPingTaskIds,
 } from "@/utils/pingTasks";
 
 describe("homepage ping task bindings", () => {
@@ -43,35 +47,71 @@ describe("homepage ping task bindings", () => {
     );
   });
 
+  it("reuses the inverted binding index for a stable bindings object", () => {
+    const bindings = { "8": ["node-a"], "9": ["node-b"] };
+    expect(invertHomepagePingTaskBindings(bindings)).toBe(
+      invertHomepagePingTaskBindings(bindings),
+    );
+  });
+
+  it("reports a binding before overview data has loaded", () => {
+    const bindings = { "8": ["node-a"], "9": ["node-b"] };
+    expect(hasHomepagePingTaskBinding("node-a", bindings)).toBe(true);
+    expect(hasHomepagePingTaskBinding("node-c", bindings)).toBe(false);
+  });
+
   it("normalizes the global six-task selection in display order", () => {
     expect(normalizeHomepageMultiPingTaskIds(["3", 1, 3, 2, 4, 5, 6, 7])).toEqual([3, 1, 2, 4, 5, 6]);
   });
 
-  it("uses the same 1-6 global tasks for every node and otherwise keeps single bindings", () => {
-    const bindings = { "8": ["node-a"], "9": ["node-b"] };
+  it("keeps non-empty per-node overrides of up to six tasks", () => {
     expect(
-      resolveHomepagePingTaskIdsByClient(["node-a", "node-b"], bindings, [3, 1, 2, 4, 5, 6]),
-    ).toEqual(
-      new Map([
-        ["node-a", [3, 1, 2, 4, 5, 6]],
-        ["node-b", [3, 1, 2, 4, 5, 6]],
-      ]),
-    );
-    expect(resolveHomepagePingTaskIdsByClient(["node-a", "node-b"], bindings)).toEqual(
-      new Map([
-        ["node-a", [8]],
-        ["node-b", [9]],
-      ]),
-    );
-    expect(resolveHomepagePingTaskIdsByClient(["node-a", "node-b"], bindings, [3, 1])).toEqual(
-      new Map([
-        ["node-a", [3, 1]],
-        ["node-b", [3, 1]],
-      ]),
-    );
+      normalizeHomepageMultiPingNodeTaskIds({
+        " node-a ": [3, 1, 2],
+        "node-b": [1, 1, 2],
+        "node-c": ["4", "5", "6", "7", "8", "9", "10"],
+        "node-d": [],
+        "": [1, 2, 3],
+      }),
+    ).toEqual({
+      "node-a": [3, 1, 2],
+      "node-b": [1, 2],
+      "node-c": [4, 5, 6, 7, 8, 9],
+    });
   });
 
-  it("requests either global multi-ping tasks or per-node single bindings, never both", () => {
+  it("prefers a node override and otherwise inherits the global order", () => {
+    const overrides = { "node-a": [7, 8, 9] };
+    expect(resolveHomepageMultiPingTaskIds("node-a", [1, 2, 3], overrides)).toEqual([
+      7, 8, 9,
+    ]);
+    expect(resolveHomepageMultiPingTaskIds("node-b", [1, 2, 3], overrides)).toEqual([
+      1, 2, 3,
+    ]);
+  });
+
+  it("initializes an override from the usable global lines without replacing an existing one", () => {
+    expect(
+      createHomepageMultiPingTaskOverride(undefined, [1, 2, 3], [2, 3, 4, 5]),
+    ).toEqual([2, 3]);
+    expect(createHomepageMultiPingTaskOverride(undefined, [1], [4, 5])).toEqual([4]);
+    expect(createHomepageMultiPingTaskOverride([4], [1, 2, 3], [1, 2, 3, 4])).toBeNull();
+    expect(createHomepageMultiPingTaskOverride(undefined, [1, 2, 3], [])).toBeNull();
+  });
+
+  it("adds, swaps and removes override lines while keeping between one and six", () => {
+    expect(patchHomepageMultiPingTaskOverride([1, 2], 2, 3)).toEqual([1, 2, 3]);
+    expect(patchHomepageMultiPingTaskOverride([1, 2], 2, 1)).toEqual([2, 1]);
+    expect(patchHomepageMultiPingTaskOverride([1, 2, 3], 0, 3)).toEqual([3, 2, 1]);
+    expect(patchHomepageMultiPingTaskOverride([1, 2, 3], 1, 9)).toEqual([1, 9, 3]);
+    expect(patchHomepageMultiPingTaskOverride([1, 2, 3], 1, null)).toEqual([1, 3]);
+    expect(patchHomepageMultiPingTaskOverride([1], 0, null)).toEqual([1]);
+    expect(patchHomepageMultiPingTaskOverride([1, 2, 3, 4, 5, 6], 6, 7)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+  });
+
+  it("uses multi-ping when available and falls back to each node's single binding", () => {
     const multiSelections = resolveHomepagePingSelections(
       ["node-a", "node-b"],
       { "8": ["node-a"], "9": ["node-b"] },
@@ -85,7 +125,7 @@ describe("homepage ping task bindings", () => {
         ["node-b", [3, 1, 2, 4, 5, 6]],
       ]),
     );
-    expect(multiSelections.requestedTaskIdsByClient).toBe(
+    expect(multiSelections.requestedTaskIdsByClient).toEqual(
       multiSelections.multiTaskIdsByClient,
     );
 
@@ -113,8 +153,21 @@ describe("homepage ping task bindings", () => {
       ]),
     );
     expect(singleSelections.multiTaskIdsByClient).toEqual(new Map());
-    expect(singleSelections.requestedTaskIdsByClient).toBe(
+    expect(singleSelections.requestedTaskIdsByClient).toEqual(
       singleSelections.singleTaskIdsByClient,
+    );
+
+    const mixedSelections = resolveHomepagePingSelections(
+      ["node-a", "node-b"],
+      { "8": ["node-a"], "9": ["node-b"] },
+      [],
+      { "node-a": [3, 1] },
+    );
+    expect(mixedSelections.multiTaskIdsByClient).toEqual(
+      new Map([["node-a", [3, 1]]]),
+    );
+    expect(mixedSelections.singleTaskIdsByClient).toEqual(
+      new Map([["node-b", [9]]]),
     );
   });
 });

@@ -43,6 +43,15 @@ export function resolvePingSampleCounts(
   return { total, lost, valid: total - lost };
 }
 
+/** 返回图表使用的 0–100 丢包百分比；旧 records 数据没有 loss 时由负延迟推导。 */
+export function resolvePingRecordLossPercent(record: PingRecord) {
+  if (typeof record.loss === "number" && Number.isFinite(record.loss)) {
+    return Math.min(100, Math.max(0, record.loss));
+  }
+  const { total, lost } = resolvePingSampleCounts(record);
+  return (lost / total) * 100;
+}
+
 function pointTimeKey(time: string) {
   const timestamp = Date.parse(time);
   return Number.isFinite(timestamp) ? String(timestamp) : time;
@@ -70,31 +79,47 @@ export function resolvePingChartInterval(
  * 少量丢包被人为拉低延迟曲线。
  */
 export function mergePingMetricSeries(series: PingMetricSeries[]): PingRecord[] {
-  const lossSeries = new Map<string, PingMetricSeries>();
+  const latencySeries = new Map<string, { client: string; taskId: number; series: PingMetricSeries }>();
+  const lossSeries = new Map<string, { client: string; taskId: number; series: PingMetricSeries }>();
+  const pairOrder: Array<{ key: string; client: string; taskId: number }> = [];
+  const seenPairs = new Set<string>();
+
   for (const item of series) {
-    if (item.metricKey !== PING_LOSS_METRIC) continue;
+    if (item.metricKey !== PING_LATENCY_METRIC && item.metricKey !== PING_LOSS_METRIC) continue;
     const taskId = parseTaskId(item.tags);
     if (taskId == null || !item.client) continue;
-    lossSeries.set(seriesKey(item.client, taskId), item);
+    const key = seriesKey(item.client, taskId);
+    if (!seenPairs.has(key)) {
+      seenPairs.add(key);
+      pairOrder.push({ key, client: item.client, taskId });
+    }
+    if (item.metricKey === PING_LATENCY_METRIC) {
+      latencySeries.set(key, { client: item.client, taskId, series: item });
+    } else {
+      lossSeries.set(key, { client: item.client, taskId, series: item });
+    }
   }
 
   const records: PingRecord[] = [];
-  for (const latency of series) {
-    if (latency.metricKey !== PING_LATENCY_METRIC) continue;
-    const taskId = parseTaskId(latency.tags);
-    if (taskId == null || !latency.client) continue;
-
-    const matchingLoss = lossSeries.get(seriesKey(latency.client, taskId));
-    const lossByTime = new Map(
-      (matchingLoss?.points ?? []).map((point) => [pointTimeKey(point.time), point] as const),
+  for (const { key, client, taskId } of pairOrder) {
+    const latency = latencySeries.get(key)?.series;
+    const loss = lossSeries.get(key)?.series;
+    const latencyByTime = new Map(
+      (latency?.points ?? []).map((point) => [pointTimeKey(point.time), point] as const),
     );
+    const lossByTime = new Map(
+      (loss?.points ?? []).map((point) => [pointTimeKey(point.time), point] as const),
+    );
+    const timeKeys = new Set<string>([...latencyByTime.keys(), ...lossByTime.keys()]);
 
-    for (const point of latency.points) {
-      const lossPoint = lossByTime.get(pointTimeKey(point.time));
-      const total = Math.max(point.count, lossPoint?.count ?? 0);
+    for (const timeKey of timeKeys) {
+      const point = latencyByTime.get(timeKey);
+      const lossPoint = lossByTime.get(timeKey);
+      const total = Math.max(point?.count ?? 0, lossPoint?.count ?? 0);
       if (total <= 0) continue; // fill_empty 产生的空格，不伪造成丢包。
 
-      const fallbackLossRatio = point.value != null && point.value < 0 ? 1 : 0;
+      const fallbackLossRatio =
+        point?.value != null && point.value < 0 ? 1 : point ? 0 : 1;
       const lossRatio = Math.max(
         0,
         Math.min(1, lossPoint?.value ?? fallbackLossRatio),
@@ -105,33 +130,40 @@ export function mergePingMetricSeries(series: PingMetricSeries[]): PingRecord[] 
       let value: number;
       if (valid <= 0) {
         value = -1;
-      } else if (point.value == null) {
-        // 有样本但 latency 为 null 只应出现在全丢包桶；防御性地跳过不完整响应。
+      } else if (point == null || point.value == null) {
+        // 有成功样本但 latency 缺失时跳过不完整响应；全丢包桶已在 valid <= 0 分支保留。
         continue;
       } else if (lost > 0) {
-        value = (point.value * total + lost) / valid;
+        value = Math.max(0, (point.value * total + lost) / valid);
       } else {
-        value = point.value;
+        value = Math.max(0, point.value);
       }
 
       records.push({
         task_id: taskId,
-        time: point.time,
+        time: point?.time ?? lossPoint!.time,
         value,
-        client: latency.client,
+        client,
         count: total,
         loss: lossRatio * 100,
       });
     }
   }
 
-  records.sort((left, right) => {
-    const timeDiff = Date.parse(String(left.time)) - Date.parse(String(right.time));
-    if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
-    if (left.client !== right.client) return left.client.localeCompare(right.client);
-    return left.task_id - right.task_id;
+  // 预解析时间戳,避免比较器里 O(n log n) 次 Date.parse;不可解析的时间归一到
+  // +Infinity(排最后),让比较器满足传递性。
+  const decorated = records.map((record) => {
+    const timeMs = Date.parse(String(record.time));
+    return { record, timeMs: Number.isFinite(timeMs) ? timeMs : Number.POSITIVE_INFINITY };
   });
-  return records;
+  decorated.sort((left, right) => {
+    if (left.timeMs !== right.timeMs) return left.timeMs - right.timeMs;
+    if (left.record.client !== right.record.client) {
+      return left.record.client.localeCompare(right.record.client);
+    }
+    return left.record.task_id - right.record.task_id;
+  });
+  return decorated.map(({ record }) => record);
 }
 
 export function reconcilePingMetricStats(
@@ -175,9 +207,32 @@ export function reconcilePingMetricStats(
   });
 }
 
+/** 同一任务的多节点丢包率按真实样本数加权，公开任务与统计回退路径共用。 */
+export function aggregatePingTaskLoss(stats: PingTaskStats[]): Map<number, number> {
+  const totals = new Map<number, { total: number; lost: number; singleLoss: number }>();
+  for (const stat of stats) {
+    const total = Math.max(0, stat.total);
+    const lost = Math.max(0, total - Math.max(0, stat.valid));
+    const existing = totals.get(stat.taskId);
+    if (existing) {
+      existing.total += total;
+      existing.lost += lost;
+    } else {
+      totals.set(stat.taskId, { total, lost, singleLoss: stat.loss });
+    }
+  }
+  return new Map(
+    [...totals].map(([taskId, value]) => [
+      taskId,
+      value.total > 0 ? (value.lost / value.total) * 100 : value.singleLoss,
+    ]),
+  );
+}
+
 /** 把按节点返回的统计行去重成旧 UI 使用的任务清单。 */
 export function pingTasksFromMetricStats(stats: PingTaskStats[]): PingTask[] {
   const tasks = new Map<number, PingTask>();
+  const lossByTask = aggregatePingTaskLoss(stats);
   for (const stat of stats) {
     const existing = tasks.get(stat.taskId);
     if (existing) {
@@ -190,7 +245,7 @@ export function pingTasksFromMetricStats(stats: PingTaskStats[]): PingTask[] {
       id: stat.taskId,
       interval: stat.interval || 60,
       name: stat.name || `任务 #${stat.taskId}`,
-      loss: stat.loss,
+      loss: lossByTask.get(stat.taskId) ?? stat.loss,
       clients: stat.client ? [stat.client] : [],
       type: stat.type || "icmp",
       target: "",

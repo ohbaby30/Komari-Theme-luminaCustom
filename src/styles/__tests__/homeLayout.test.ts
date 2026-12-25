@@ -29,6 +29,13 @@ describe("home responsive layout contracts", () => {
     expect(homeSource).toContain("onExpandedChange={setControlsExpanded}");
   });
 
+  it("reclaims the reserved header space after timed hiding", () => {
+    expect(homeSource).toContain('is-home-header-hidden');
+    expect(homeCss).toMatch(
+      /\.home-dashboard\.is-home-header-hidden\s*\{[^}]*padding-top:\s*0/,
+    );
+  });
+
   it("keeps both horizontal edges inside viewport safe areas", () => {
     expect(surfaceCss).toContain("env(safe-area-inset-left, 0px)");
     expect(surfaceCss).toContain("env(safe-area-inset-right, 0px)");
@@ -74,8 +81,16 @@ describe("home responsive layout contracts", () => {
     expect(homeSource).toContain("{homeReady && <FloatingControls");
   });
 
+  it("keeps filter reordering desktop-only and lets mobile region chips wrap", () => {
+    expect(nodeGridSource).toContain("useMediaQuery(MOBILE_VIEWPORT_QUERY, true)");
+    expect(nodeGridSource).toContain("canReorderFilters && !isMobileViewport");
+    expect(homeCss).toMatch(
+      /@media \(max-width: 720px\)[\s\S]*?\.home-region-chips\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*visible;/,
+    );
+  });
+
   it("keeps access and initial home hydration behind one shell-owned spinner", () => {
-    expect(appShellSource).toContain("useNodeStoreStatus(canHydrateHome)");
+    expect(appShellSource).toContain("useNodeStoreStatus(canRetainNodeStore)");
     expect(appShellSource).toContain("isCheckingAccess || isCheckingHomeData");
     expect(appShellSource).toContain("isCheckingShell ?");
     expect(routerSource).toContain('import { Home } from "@/pages/Home"');

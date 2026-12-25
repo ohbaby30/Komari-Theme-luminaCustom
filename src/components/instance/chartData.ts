@@ -1,3 +1,5 @@
+import { clamp } from "@/utils/format";
+
 export type TimedMetricPoint = {
   time: number;
   // null = 真实断点 (丢包或检测到的中断)——切断线条。
@@ -96,11 +98,15 @@ export function detectTypicalIntervalSeconds(
   return gaps.length > 0 ? median(gaps) : fallbackSeconds;
 }
 
+// fillMissingMetricPoints 默认最大输出点数，避免异常时间跨度同步分配海量对象。
+const DEFAULT_MAX_FILLED_POINTS = 4_000;
+
 export function fillMissingMetricPoints(
   points: TimedMetricPoint[],
   options?: {
     intervalSeconds?: number;
     matchToleranceSeconds?: number;
+    maxPoints?: number;
   },
 ) {
   const normalized = normalizePoints(points);
@@ -114,6 +120,11 @@ export function fillMissingMetricPoints(
   }
 
   const matchToleranceSeconds = options?.matchToleranceSeconds ?? intervalSeconds / 2;
+  const maxPoints = Math.max(
+    sortedPoints.length,
+    Math.floor(options?.maxPoints ?? DEFAULT_MAX_FILLED_POINTS),
+  );
+  const maxSyntheticNulls = Math.max(0, maxPoints - sortedPoints.length);
   const base = Object.fromEntries(keys.map((key) => [key, null] as const));
   const filled: TimedMetricPoint[] = [];
   const appendUnmatched = (point: TimedMetricPoint) => {
@@ -124,11 +135,25 @@ export function fillMissingMetricPoints(
       filled[filled.length - 1] = { ...previous, ...point };
     }
   };
+  let syntheticNulls = 0;
+  const appendSyntheticNull = (time: number) => {
+    if (syntheticNulls >= maxSyntheticNulls) return false;
+    const previous = filled[filled.length - 1];
+    if (previous && time <= previous.time) return false;
+    filled.push({ ...base, time });
+    syntheticNulls += 1;
+    return true;
+  };
   const start = sortedPoints[0].time;
   const end = sortedPoints[sortedPoints.length - 1].time;
+  const sparseSpan = (end - start) / intervalSeconds > maxPoints;
   let pointer = 0;
+  let current = start;
+  let guardSteps = 0;
+  const maxIterations = maxPoints + sortedPoints.length + 16;
 
-  for (let current = start; current <= end; current += intervalSeconds) {
+  while (current <= end && guardSteps < maxIterations) {
+    guardSteps += 1;
     while (
       pointer < sortedPoints.length &&
       sortedPoints[pointer].time < current - matchToleranceSeconds
@@ -143,18 +168,41 @@ export function fillMissingMetricPoints(
         ? sortedPoints[pointer]
         : null;
 
-    // 内部采样吸附到网格时间，但保留最新采样自己的时间戳——否则不在网格上的末点会被前移
-    // 半个 interval，导致图表右边缘和覆盖范围标签都偏移。
-    const isLastSample = matched === sortedPoints[sortedPoints.length - 1];
-    filled.push(
-      matched
-        ? { ...base, ...matched, time: isLastSample ? matched.time : current }
-        : { ...base, time: current },
-    );
-
     if (matched) {
+      // 内部采样吸附到网格时间，但保留最新采样自己的时间戳——否则不在网格上的末点会被前移
+      // 半个 interval，导致图表右边缘和覆盖范围标签都偏移。
+      const isLastSample = matched === sortedPoints[sortedPoints.length - 1];
+      appendUnmatched({ ...base, ...matched, time: isLastSample ? matched.time : current });
       pointer += 1;
+      const next = current + intervalSeconds;
+      if (!(next > current)) break;
+      current = next;
+      continue;
     }
+
+    if (pointer >= sortedPoints.length) break;
+
+    const nextSampleTime = sortedPoints[pointer].time;
+    const gapSteps = (nextSampleTime - current) / intervalSeconds;
+    const shouldJumpGap =
+      sparseSpan || syntheticNulls + gapSteps > maxSyntheticNulls;
+
+    if (shouldJumpGap) {
+      // 超大空缺无需逐格补 null：只在空缺两端各放最多一个 null 断线，再直接跳到下一个真实采样。
+      appendSyntheticNull(current);
+      const trailingNullTime = nextSampleTime - intervalSeconds;
+      if (trailingNullTime > current && trailingNullTime < nextSampleTime - matchToleranceSeconds) {
+        appendSyntheticNull(trailingNullTime);
+      }
+      if (!(nextSampleTime > current)) break;
+      current = nextSampleTime;
+      continue;
+    }
+
+    appendSyntheticNull(current);
+    const next = current + intervalSeconds;
+    if (!(next > current)) break;
+    current = next;
   }
 
   while (pointer < sortedPoints.length) {
@@ -255,8 +303,6 @@ export function interpolateMetricGaps(
   const multiplier = options?.maxGapMultiplier ?? 6;
   const minCapSeconds = options?.minCapSeconds ?? 120;
   const maxCapSeconds = options?.maxCapSeconds ?? 1_800;
-  const clamp = (value: number, min: number, max: number) =>
-    Math.max(min, Math.min(max, value));
 
   for (const key of keys) {
     const validIndices: number[] = [];
@@ -303,7 +349,7 @@ export function interpolateMetricGaps(
   return out;
 }
 
-export function cutPeakValues<T extends { [key: string]: any }>(
+export function cutPeakValues<T extends { [key: string]: number | null | undefined }>(
   data: T[],
   keys: string[],
   alpha = 0.1,
@@ -319,64 +365,73 @@ export function cutPeakValues<T extends { [key: string]: any }>(
     // 记下哪些点本来就没值 (丢包/空缺)。下面的 EWMA 过程绝不能回填这些点——只能补它自己
     // 移除的尖峰——否则丢包空缺会被渲染成假的延迟。
     const originallyMissing = new Set<number>();
-    for (let index = 0; index < result.length; index += 1) {
-      const value = result[index][key];
+    for (let index = 0; index < data.length; index += 1) {
+      const value = data[index][key];
       if (value == null || typeof value !== "number" || !Number.isFinite(value)) {
         originallyMissing.add(index);
       }
     }
 
-    for (let index = 0; index < result.length; index += 1) {
-      const currentValue = result[index][key];
-      if (currentValue == null || typeof currentValue !== "number") continue;
+    // 仅基于原始未修改序列做尖峰判定，避免左侧被置空后污染右侧邻域基准。
+    const spikes = new Set<number>();
+    for (let index = 0; index < data.length; index += 1) {
+      if (originallyMissing.has(index)) continue;
+      const currentValue = data[index][key] as number;
 
-      const neighbors: number[] = [];
+      const windowValues: number[] = [];
       for (
         let pointer = Math.max(0, index - halfWindow);
-        pointer <= Math.min(result.length - 1, index + halfWindow);
+        pointer <= Math.min(data.length - 1, index + halfWindow);
         pointer += 1
       ) {
-        if (pointer === index) continue;
-        const neighbor = result[pointer][key];
-        if (neighbor != null && typeof neighbor === "number" && Number.isFinite(neighbor)) {
-          neighbors.push(neighbor);
+        if (originallyMissing.has(pointer)) continue;
+        const value = data[pointer][key];
+        if (value != null && typeof value === "number" && Number.isFinite(value)) {
+          windowValues.push(value);
         }
       }
 
-      if (neighbors.length < 2) continue;
+      if (windowValues.length < 3) continue;
 
-      const mean = neighbors.reduce((sum, value) => sum + value, 0) / neighbors.length;
-      if (mean > 0) {
-        const relativeChange = Math.abs(currentValue - mean) / mean;
-        if (relativeChange > spikeThreshold) {
-          result[index] = {
-            ...result[index],
-            [key]: null,
-          };
+      // 用含自身窗口的中位数作基准并仅削向上尖峰：防止极端高点拉偏邻域均值并反向误杀正常基线点。
+      const baseline = median(windowValues);
+      if (baseline > 0) {
+        if (currentValue > baseline && (currentValue - baseline) / baseline > spikeThreshold) {
+          spikes.add(index);
         }
-      } else if (Math.abs(currentValue) > 10) {
-        result[index] = {
-          ...result[index],
-          [key]: null,
-        };
+      } else if (currentValue > 10) {
+        spikes.add(index);
+      }
+    }
+
+    // 找到首个未被判定为尖峰的有效点，用于回填开头连续尖峰（单向 EWMA 在首点之前无历史值）。
+    let firstBaseline: number | null = null;
+    for (let index = 0; index < data.length; index += 1) {
+      if (!originallyMissing.has(index) && !spikes.has(index)) {
+        firstBaseline = data[index][key] as number;
+        break;
       }
     }
 
     let ewma: number | null = null;
     for (let index = 0; index < result.length; index += 1) {
-      const currentValue = result[index][key];
-      if (currentValue != null && typeof currentValue === "number" && Number.isFinite(currentValue)) {
+      if (originallyMissing.has(index)) continue;
+      if (!spikes.has(index)) {
+        const currentValue = data[index][key] as number;
         ewma = ewma == null ? currentValue : alpha * currentValue + (1 - alpha) * ewma;
         result[index] = {
           ...result[index],
           [key]: ewma,
         };
-      } else if (ewma != null && !originallyMissing.has(index)) {
-        // 平滑掉刚移除的尖峰，但真实丢包空缺保持 null。
-        result[index] = {
-          ...result[index],
-          [key]: ewma,
-        };
+      } else {
+        // 平滑掉刚移除的尖峰：有前序 EWMA 用前序值，首段尖峰回退至首个正常基准值，避免首点出现伪丢包断点。
+        const replacement = ewma ?? firstBaseline;
+        if (replacement != null) {
+          result[index] = {
+            ...result[index],
+            [key]: replacement,
+          };
+        }
       }
     }
   }
@@ -387,6 +442,66 @@ export function cutPeakValues<T extends { [key: string]: any }>(
 // 桶内偏离均值超过这个相对比例才判定为「真尖峰」，保峰模式下输出极值而非均值。
 // 调小 → 更多波动被保留（线更跳）；调大 → 只有非常突出的尖峰才显出来。
 const PEAK_PRESERVE_SPIKE_RATIO = 0.3;
+
+interface AlignedBucketReducer {
+  addValue: (seriesIndex: number, bucket: number, pointIndex: number, value: number) => void;
+  getValue: (seriesIndex: number, bucket: number) => number | undefined;
+}
+
+function downsampleAlignedWith(
+  times: number[],
+  perTask: Array<Array<number | null | undefined>>,
+  maxPoints: number,
+  createReducer: (seriesCount: number, bucketCount: number) => AlignedBucketReducer,
+): { times: number[]; perTask: Array<Array<number | null | undefined>> } {
+  const length = times.length;
+  if (length <= maxPoints || maxPoints <= 0) return { times, perTask };
+
+  const min = times[0];
+  const max = times[length - 1];
+  const span = max - min;
+  if (!(span > 0)) return { times, perTask };
+  const bucketDuration = span / maxPoints;
+
+  const seriesCount = perTask.length;
+  const reducer = createReducer(seriesCount, maxPoints);
+  const timeSum = new Array<number>(maxPoints).fill(0);
+  const timeCount = new Array<number>(maxPoints).fill(0);
+  const nullCount = perTask.map(() => new Array<number>(maxPoints).fill(0));
+
+  for (let pointIndex = 0; pointIndex < length; pointIndex += 1) {
+    let bucket = Math.floor((times[pointIndex] - min) / bucketDuration);
+    if (bucket < 0) bucket = 0;
+    else if (bucket >= maxPoints) bucket = maxPoints - 1;
+    timeSum[bucket] += times[pointIndex];
+    timeCount[bucket] += 1;
+
+    for (let seriesIndex = 0; seriesIndex < seriesCount; seriesIndex += 1) {
+      const value = perTask[seriesIndex]?.[pointIndex];
+      if (value === null) {
+        nullCount[seriesIndex][bucket] += 1;
+      } else if (typeof value === "number" && Number.isFinite(value)) {
+        reducer.addValue(seriesIndex, bucket, pointIndex, value);
+      }
+    }
+  }
+
+  const outTimes: number[] = [];
+  const outPerTask: Array<Array<number | null | undefined>> = perTask.map(() => []);
+  for (let bucket = 0; bucket < maxPoints; bucket += 1) {
+    if (timeCount[bucket] === 0) continue;
+    outTimes.push(timeSum[bucket] / timeCount[bucket]);
+    for (let seriesIndex = 0; seriesIndex < seriesCount; seriesIndex += 1) {
+      outPerTask[seriesIndex].push(
+        nullCount[seriesIndex][bucket] > 0
+          ? null
+          : reducer.getValue(seriesIndex, bucket),
+      );
+    }
+  }
+
+  return { times: outTimes, perTask: outPerTask };
+}
 
 // 按时间等宽分桶降采样：降到 uPlot 抽稀阈值以下避免尖刺。
 // 三态保留：任何 null→null（断点优先，避免丢包被均值吞掉），有值→见下，全 off-phase→undefined。
@@ -399,78 +514,84 @@ export function downsampleAligned(
   maxPoints: number,
   preservePeaks = false,
 ): { times: number[]; perTask: Array<Array<number | null | undefined>> } {
-  const length = times.length;
-  if (length <= maxPoints || maxPoints <= 0) return { times, perTask };
+  return downsampleAlignedWith(times, perTask, maxPoints, (seriesCount, bucketCount) => {
+    const valueSum = Array.from({ length: seriesCount }, () =>
+      new Array<number>(bucketCount).fill(0),
+    );
+    const valueCount = Array.from({ length: seriesCount }, () =>
+      new Array<number>(bucketCount).fill(0),
+    );
+    // 仅保峰模式需要：记录每桶每序列的最大/最小值，用来判断并输出尖峰极值。
+    const valueMax = preservePeaks
+      ? Array.from({ length: seriesCount }, () =>
+          new Array<number>(bucketCount).fill(Number.NEGATIVE_INFINITY),
+        )
+      : null;
+    const valueMin = preservePeaks
+      ? Array.from({ length: seriesCount }, () =>
+          new Array<number>(bucketCount).fill(Number.POSITIVE_INFINITY),
+        )
+      : null;
 
-  const min = times[0];
-  const max = times[length - 1];
-  const span = max - min;
-  if (!(span > 0)) return { times, perTask };
-  const bucketDuration = span / maxPoints;
+    return {
+      addValue(seriesIndex, bucket, _pointIndex, value) {
+        valueSum[seriesIndex][bucket] += value;
+        valueCount[seriesIndex][bucket] += 1;
+        if (valueMax && value > valueMax[seriesIndex][bucket]) {
+          valueMax[seriesIndex][bucket] = value;
+        }
+        if (valueMin && value < valueMin[seriesIndex][bucket]) {
+          valueMin[seriesIndex][bucket] = value;
+        }
+      },
+      getValue(seriesIndex, bucket) {
+        const count = valueCount[seriesIndex][bucket];
+        if (count === 0) return undefined; // 全 off-phase：跨过、不当断点
+        const mean = valueSum[seriesIndex][bucket] / count;
+        if (!preservePeaks || !valueMax || !valueMin) return mean;
 
-  const seriesCount = perTask.length;
-  const timeSum = new Array<number>(maxPoints).fill(0);
-  const timeCount = new Array<number>(maxPoints).fill(0);
-  const valueSum = perTask.map(() => new Array<number>(maxPoints).fill(0));
-  const valueCount = perTask.map(() => new Array<number>(maxPoints).fill(0));
-  const nullCount = perTask.map(() => new Array<number>(maxPoints).fill(0));
-  // 仅保峰模式需要：记录每桶每序列的最大/最小值，用来判断并输出尖峰极值。
-  const valueMax = preservePeaks
-    ? perTask.map(() => new Array<number>(maxPoints).fill(Number.NEGATIVE_INFINITY))
-    : null;
-  const valueMin = preservePeaks
-    ? perTask.map(() => new Array<number>(maxPoints).fill(Number.POSITIVE_INFINITY))
-    : null;
+        // 保峰：取偏离均值更大的一侧极值；只有偏离超过阈值才用极值，否则保持均值基线干净。
+        const upDev = valueMax[seriesIndex][bucket] - mean;
+        const downDev = mean - valueMin[seriesIndex][bucket];
+        const extreme =
+          upDev >= downDev ? valueMax[seriesIndex][bucket] : valueMin[seriesIndex][bucket];
+        const extDev = Math.max(upDev, downDev);
+        return mean > 0 && extDev > mean * PEAK_PRESERVE_SPIKE_RATIO ? extreme : mean;
+      },
+    };
+  });
+}
 
-  for (let i = 0; i < length; i += 1) {
-    let bucket = Math.floor((times[i] - min) / bucketDuration);
-    if (bucket < 0) bucket = 0;
-    else if (bucket >= maxPoints) bucket = maxPoints - 1;
-    timeSum[bucket] += times[i];
-    timeCount[bucket] += 1;
-    for (let s = 0; s < seriesCount; s += 1) {
-      const value = perTask[s][i];
-      if (typeof value === "number" && Number.isFinite(value)) {
-        valueSum[s][bucket] += value;
-        valueCount[s][bucket] += 1;
-        if (valueMax && value > valueMax[s][bucket]) valueMax[s][bucket] = value;
-        if (valueMin && value < valueMin[s][bucket]) valueMin[s][bucket] = value;
-      } else if (value === null) {
-        nullCount[s][bucket] += 1;
-      }
-    }
-  }
+// 与 downsampleAligned 相同的时间分桶规则，但数值按每个点代表的原始样本数加权。
+// Ping 丢包率必须走这条路径：例如 1/1 丢包与 0/59 丢包合并后应为 1/60，
+// 不能把 100% 和 0% 简单平均成 50%。null 仍代表真实断点，undefined 仍是错相采样。
+export function downsampleWeightedAligned(
+  times: number[],
+  perTask: Array<Array<number | null | undefined>>,
+  perTaskWeights: Array<Array<number | null | undefined>>,
+  maxPoints: number,
+): { times: number[]; perTask: Array<Array<number | null | undefined>> } {
+  return downsampleAlignedWith(times, perTask, maxPoints, (seriesCount, bucketCount) => {
+    const weightedValueSum = Array.from({ length: seriesCount }, () =>
+      new Array<number>(bucketCount).fill(0),
+    );
+    const weightSum = Array.from({ length: seriesCount }, () =>
+      new Array<number>(bucketCount).fill(0),
+    );
 
-  const outTimes: number[] = [];
-  const outPerTask: Array<Array<number | null | undefined>> = perTask.map(() => []);
-  for (let bucket = 0; bucket < maxPoints; bucket += 1) {
-    if (timeCount[bucket] === 0) continue; // 跳过没有任何样本的空桶
-    outTimes.push(timeSum[bucket] / timeCount[bucket]);
-    for (let s = 0; s < seriesCount; s += 1) {
-      if (nullCount[s][bucket] > 0) {
-        outPerTask[s].push(null); // 断点优先：桶内有丢包就断开
-        continue;
-      }
-      if (valueCount[s][bucket] === 0) {
-        outPerTask[s].push(undefined); // 全 off-phase：跨过、不当断点
-        continue;
-      }
-      const mean = valueSum[s][bucket] / valueCount[s][bucket];
-      if (!preservePeaks || !valueMax || !valueMin) {
-        outPerTask[s].push(mean);
-        continue;
-      }
-      // 保峰：取偏离均值更大的一侧极值；只有偏离超过阈值才用极值，否则保持均值基线干净。
-      const upDev = valueMax[s][bucket] - mean;
-      const downDev = mean - valueMin[s][bucket];
-      const extreme = upDev >= downDev ? valueMax[s][bucket] : valueMin[s][bucket];
-      const extDev = Math.max(upDev, downDev);
-      const isSpike = mean > 0 && extDev > mean * PEAK_PRESERVE_SPIKE_RATIO;
-      outPerTask[s].push(isSpike ? extreme : mean);
-    }
-  }
-
-  return { times: outTimes, perTask: outPerTask };
+    return {
+      addValue(seriesIndex, bucket, pointIndex, value) {
+        const weight = perTaskWeights[seriesIndex]?.[pointIndex];
+        if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) return;
+        weightedValueSum[seriesIndex][bucket] += value * weight;
+        weightSum[seriesIndex][bucket] += weight;
+      },
+      getValue(seriesIndex, bucket) {
+        const weight = weightSum[seriesIndex][bucket];
+        return weight > 0 ? weightedValueSum[seriesIndex][bucket] / weight : undefined;
+      },
+    };
+  });
 }
 
 // 按点数的滑动平均：每个数值点取前后各 floor(window/2) 个点取均值。降采样后各时段点数一致，

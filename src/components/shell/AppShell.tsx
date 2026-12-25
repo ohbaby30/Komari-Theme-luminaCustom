@@ -1,15 +1,19 @@
 import { Outlet, useLocation } from "react-router-dom";
 import { Lock } from "lucide-react";
 import { BackgroundLayer } from "./BackgroundLayer";
+import { AmbientEffectLayer } from "./AmbientEffectLayer";
 import { Spinner } from "@/components/ui/Spinner";
 import { useAppearance } from "@/hooks/useAppearance";
 import { useAuth } from "@/hooks/useAuth";
+import { usePreferencesSync } from "@/hooks/usePreferences";
 import { usePublicConfig } from "@/hooks/usePublicConfig";
 import { useSiteMetadata } from "@/hooks/useSiteMetadata";
 import { useMetricColorsSync } from "@/hooks/useMetricColors";
 import { useNodeStoreStatus } from "@/hooks/useNode";
+import { PwaPullToRefresh } from "./PwaPullToRefresh";
 
 export function AppShell() {
+  usePreferencesSync();
   useAppearance();
   useSiteMetadata();
   useMetricColorsSync();
@@ -34,16 +38,20 @@ export function AppShell() {
     auth.data?.logged_in !== true;
   const isHomeDashboard =
     normalizedPath === "/" && new URLSearchParams(search).get("view") !== "theme-manage";
-  const canHydrateHome =
-    isHomeDashboard && !isCheckingAccess && !accessError && !isPrivateVisitor;
-  const homeStoreStatus = useNodeStoreStatus(canHydrateHome);
+  const pullRefreshActive = isDataRoute && (normalizedPath !== "/" || isHomeDashboard);
+  // 外层跨数据路由保活，懒加载目标页时也不会因暂时没有页面订阅者而清空节点与趋势。
+  const canRetainNodeStore =
+    pullRefreshActive && !isCheckingAccess && !accessError && !isPrivateVisitor;
+  const homeStoreStatus = useNodeStoreStatus(canRetainNodeStore);
   const isCheckingHomeData =
-    canHydrateHome && !homeStoreStatus.hydrated && !homeStoreStatus.nodeInfoError;
+    isHomeDashboard && canRetainNodeStore && !homeStoreStatus.hydrated && !homeStoreStatus.nodeInfoError;
   const isCheckingShell = isCheckingAccess || isCheckingHomeData;
   return (
     <div className="relative flex min-h-screen flex-col">
+      <PwaPullToRefresh active={pullRefreshActive} />
       <BackgroundLayer />
-      <main className="app-main flex-1 px-3 pb-8 sm:px-5 md:px-6 lg:px-8">
+      <AmbientEffectLayer />
+      <main className="app-main flex-1 pb-8">
         <div className="mx-auto w-full max-w-[1720px]">
           {isCheckingShell ? (
             <div className="flex min-h-[60vh] items-center justify-center">

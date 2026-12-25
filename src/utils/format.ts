@@ -1,4 +1,9 @@
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
+const CLOCK_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 const TRAFFIC_RATE_THRESHOLDS: Array<{ unit: Exclude<TrafficRateUnit, "bps">; divisor: number }> = [
   { unit: "Tbps", divisor: 1_000_000_000_000 },
   { unit: "Gbps", divisor: 1_000_000_000 },
@@ -13,6 +18,40 @@ type TrafficRateUnit = "bps" | "Kbps" | "Mbps" | "Gbps" | "Tbps";
 interface TrafficRateDisplay {
   value: string;
   unit: TrafficRateUnit;
+}
+
+export function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+export function clamp01(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+}
+
+/** 统一解析时间戳（Unix 秒/毫秒数值、纯数字字符串或 ISO 日期串），失败返回 null。 */
+export function parseTimestampMs(value: string | number | null | undefined): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return value > 1_000_000_000_000 ? value : value * 1000;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  // 纯数字字符串（排除 4 位年份等短数字，避免与 Date.parse("2026") 冲突）按 Unix 秒/毫秒解析。
+  if (/^\d{5,}(?:\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return numeric > 1_000_000_000_000 ? numeric : numeric * 1000;
+    }
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** 按本地时区格式化 YYYY-MM-DD 日期键。 */
+export function formatLocalDateKey(value: Date | number): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
 export function trimFixed(value: number, digits: number): string {
@@ -41,6 +80,12 @@ export function formatBytes(n: number | undefined | null): string {
   if (idx === 0) return `${Math.round(v)} ${UNITS[idx]}`;
   const dec = v >= 100 ? 0 : v >= 10 ? 1 : 2;
   return `${v.toFixed(dec)} ${UNITS[idx]}`;
+}
+
+/** 只显示时分（本地时区），用于峰值时间、更新时间等场景。 */
+export function formatClockTime(timeMs: number | null | undefined): string {
+  if (timeMs == null || !Number.isFinite(timeMs)) return "—";
+  return CLOCK_TIME_FORMATTER.format(timeMs);
 }
 
 function formatRateValue(value: number): string {
@@ -103,8 +148,9 @@ export function formatUptimeDays(seconds: number): { value: string; unit: string
   if (days >= 1) return { value: Math.floor(days).toString(), unit: "天" };
   const hours = seconds / 3600;
   if (hours >= 1) return { value: Math.floor(hours).toString(), unit: "小时" };
-  const minutes = seconds / 60;
-  return { value: Math.floor(minutes).toString(), unit: "分钟" };
+  // 不足 1 分钟向上取整,避免刚上线显示成「0 分钟」而 <=0 又显示「—」的口径分裂。
+  const minutes = Math.max(1, Math.floor(seconds / 60));
+  return { value: minutes.toString(), unit: "分钟" };
 }
 
 // 将 `expired_at` 解析为毫秒；空值、Go 零时和 0/-1 哨兵均表示无到期。
@@ -149,7 +195,6 @@ export function formatExpireDays(
   const tone = resolveExpireTone(days);
   if (days == null) return { value: "—", unit: "", tone };
   if (tone === "long") return { value: "长期", unit: "", tone };
-  if (tone === "ok" || tone === "warn") return { value: days.toString(), unit: "天", tone };
   if (days > 0) return { value: days.toString(), unit: "天", tone };
   if (days === 0) return { value: "今日", unit: "", tone };
   return { value: "已过期", unit: "", tone };

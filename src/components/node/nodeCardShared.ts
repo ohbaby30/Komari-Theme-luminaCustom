@@ -1,6 +1,8 @@
 // 大卡与紧凑卡共享的格式化和命中逻辑。
 
 import { formatUptimeDays, trimFixed } from "@/utils/format";
+import { latencyHeatColor, lossHeatColor } from "@/utils/metricTone";
+import type { PingOverviewBucket } from "@/types/komari";
 
 /** 卡片标签行的完整 tag 列表 tooltip(几种卡片布局共用同一文案)。 */
 export function joinTagTitle(tags: { label: string }[]) {
@@ -28,7 +30,17 @@ export function formatCompactUptime(seconds: number) {
 }
 
 /** 区分已绑定但无样本与未配置 Ping。 */
-export function pingEmptyLabels(hasHomepagePingBinding: boolean): { title: string; text: string } {
+export function pingEmptyLabels(
+  hasHomepagePingBinding: boolean,
+  pingLoading = false,
+  pingError = false,
+): { title: string; text: string } {
+  if (hasHomepagePingBinding && pingLoading) {
+    return { title: "正在加载首页 Ping", text: "加载中" };
+  }
+  if (hasHomepagePingBinding && pingError) {
+    return { title: "首页 Ping 加载失败", text: "加载失败" };
+  }
   return hasHomepagePingBinding
     ? { title: "暂无有效样本", text: "无样本" }
     : { title: "未配置首页 Ping", text: "未配置" };
@@ -67,4 +79,76 @@ export function getBarGeometry(width: number, count: number): { gap: number; bar
   const gap = count > 48 ? 1 : 2;
   const barWidth = Math.max(1, (width - gap * (count - 1)) / Math.max(1, count));
   return { gap, barWidth };
+}
+
+// 延迟/丢包柱的统一取值模型:激活判定/柱高/颜色/透明度只在这一处定义,canvas(大卡/列表)、
+// DOM(紧凑卡)、SVG(迷你卡)三种渲染层各自消费,避免规则漂移。基准取大卡规则:
+// 延迟与丢包都使用固定高度，严重度只由绝对值颜色表达，便于跨节点比较。
+export interface HealthBarSlotModel {
+  active: boolean;
+  /** 柱高占比(0-1)。 */
+  heightFraction: number;
+  /** CSS 颜色;canvas 侧需再经 safeCanvasColor 解析。 */
+  color: string;
+  alpha: number;
+}
+
+/** DOM、SVG 与 Canvas 统一采用 1.55 倍抬高和 54% 背景透明度。 */
+export function healthBarInteractionModel(
+  slot: HealthBarSlotModel,
+  isHovered: boolean,
+  hoverProgress: number,
+) {
+  const progress = Math.max(0, Math.min(1, hoverProgress));
+  if (isHovered) {
+    return {
+      heightFraction: Math.min(1, slot.heightFraction * (1 + 0.55 * progress)),
+      alpha: slot.alpha + (1 - slot.alpha) * progress,
+    };
+  }
+  return {
+    heightFraction: slot.heightFraction,
+    alpha: slot.alpha * (1 - 0.46 * progress),
+  };
+}
+
+const HEALTH_LOSS_BAR_HEIGHT = 0.84;
+const HEALTH_INACTIVE_BAR_HEIGHT = 0.25;
+
+export function healthBarSlotModel(
+  bucket: PingOverviewBucket,
+  kind: "latency" | "loss",
+): HealthBarSlotModel {
+  if (kind === "latency") {
+    const value = bucket.value;
+    if (value != null && Number.isFinite(value) && value >= 0) {
+      return {
+        active: true,
+        heightFraction: HEALTH_LOSS_BAR_HEIGHT,
+        color: latencyHeatColor(value),
+        alpha: 0.94,
+      };
+    }
+    return {
+      active: false,
+      heightFraction: HEALTH_INACTIVE_BAR_HEIGHT,
+      color: "var(--progress-bg)",
+      alpha: 0.55,
+    };
+  }
+  const loss = bucket.loss;
+  if (loss != null && Number.isFinite(loss) && bucket.total > 0) {
+    return {
+      active: true,
+      heightFraction: HEALTH_LOSS_BAR_HEIGHT,
+      color: lossHeatColor(loss),
+      alpha: 0.94,
+    };
+  }
+  return {
+    active: false,
+    heightFraction: HEALTH_LOSS_BAR_HEIGHT,
+    color: "var(--progress-bg)",
+    alpha: 0.42,
+  };
 }

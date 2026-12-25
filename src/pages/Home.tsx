@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { NodeGrid } from "@/components/node/NodeGrid";
 import { FloatingControls } from "@/components/shell/FloatingControls";
@@ -11,15 +11,64 @@ const ThemeManage = lazy(() =>
   import("@/pages/ThemeManage").then((module) => ({ default: module.ThemeManage })),
 );
 
+let homeHeaderHiddenForDocument = false;
+let homeHeaderHiddenConfigKey: string | null = null;
+
 function HomeDashboard() {
   const [controlsExpanded, setControlsExpanded] = useState(false);
   const themeSettings = useThemeSettings();
+  const autoHideConfigKey = themeSettings.enableHomeHeaderAutoHide
+    ? String(themeSettings.homeHeaderVisibleSeconds)
+    : null;
+  const [headerHiddenForDocument, setHeaderHiddenForDocument] = useState(
+    () =>
+      homeHeaderHiddenForDocument &&
+      homeHeaderHiddenConfigKey !== null &&
+      homeHeaderHiddenConfigKey === autoHideConfigKey,
+  );
   const { hydrated: storeHydrated } = useNodeStoreStatus();
   const homeReady = themeSettings.isReady && storeHydrated;
+  const homeHeaderHidden =
+    themeSettings.enableHomeHeaderAutoHide &&
+    headerHiddenForDocument &&
+    homeHeaderHiddenConfigKey === autoHideConfigKey;
+
+  useEffect(() => {
+    if (!themeSettings.isReady) return;
+    if (!themeSettings.enableHomeHeaderAutoHide) {
+      homeHeaderHiddenForDocument = false;
+      homeHeaderHiddenConfigKey = null;
+      setHeaderHiddenForDocument(false);
+      return;
+    }
+    if (homeHeaderHiddenConfigKey !== autoHideConfigKey) {
+      homeHeaderHiddenForDocument = false;
+      homeHeaderHiddenConfigKey = autoHideConfigKey;
+      setHeaderHiddenForDocument(false);
+    }
+    if (homeHeaderHiddenForDocument && homeHeaderHiddenConfigKey === autoHideConfigKey) {
+      if (!headerHiddenForDocument) setHeaderHiddenForDocument(true);
+      return;
+    }
+    if (!homeReady) return;
+    const timeoutId = window.setTimeout(() => {
+      homeHeaderHiddenForDocument = true;
+      homeHeaderHiddenConfigKey = autoHideConfigKey;
+      setHeaderHiddenForDocument(true);
+    }, themeSettings.homeHeaderVisibleSeconds * 1000);
+    return () => window.clearTimeout(timeoutId);
+  }, [
+    autoHideConfigKey,
+    headerHiddenForDocument,
+    homeReady,
+    themeSettings.enableHomeHeaderAutoHide,
+    themeSettings.homeHeaderVisibleSeconds,
+    themeSettings.isReady,
+  ]);
 
   return (
     <div
-      className={`home-dashboard relative pb-2${controlsExpanded ? " is-controls-expanded" : ""}`}
+      className={`home-dashboard relative pb-2${controlsExpanded ? " is-controls-expanded" : ""}${homeHeaderHidden ? " is-home-header-hidden" : ""}`}
     >
       {homeReady && <FloatingControls onExpandedChange={setControlsExpanded} />}
       <NodeGrid />

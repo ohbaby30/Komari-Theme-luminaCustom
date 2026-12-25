@@ -8,7 +8,6 @@ import {
   CircleDollarSign,
   Clock3,
   Cpu,
-  Database,
   Gauge,
   HardDrive,
   MemoryStick,
@@ -20,24 +19,26 @@ import { Flag } from "@/components/ui/Flag";
 import { OsLogo } from "@/components/ui/OsLogo";
 import { useNodeCardModel } from "@/hooks/useNodeCardModel";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
-import { formatBytes } from "@/utils/format";
-import {
-  latencyHeatColor,
-  lossHeatColor,
-  speedRateColor,
-  speedRateColorFromBytes,
-} from "@/utils/metricTone";
+import { clamp01, formatBytes } from "@/utils/format";
+import { speedRateColor, speedRateColorFromBytes } from "@/utils/metricTone";
+import { supportsFineHover } from "@/utils/mediaQuery";
 import { formatHealthBucketTooltip } from "./pingBucketText";
 import { MultiPingStatus } from "./MultiPingStatus";
 import {
   formatCompactExpire,
   formatCompactPercent,
   formatCompactUptime,
+  healthBarSlotModel,
   joinTagTitle,
   nodeDetailLinkLabels,
   pingEmptyLabels,
   TRAFFIC_SLIVER_RATIO,
 } from "./nodeCardShared";
+import { NodeTodayTrafficPopover } from "./NodeTodayTrafficPopover";
+import { MerchantLinkAction } from "./MerchantLinkAction";
+import { TrafficQuotaLabel } from "./TrafficQuotaLabel";
+import type { TrafficResetDisplay } from "@/utils/trafficReset";
+import type { NodeMerchantLink } from "@/utils/merchantLinks";
 import type {
   NodeInfo,
   NodeMetrics,
@@ -53,11 +54,6 @@ const HEALTH_BAR_COUNT = 18;
 type CompactNode = NodeInfo & NodeMetrics;
 type CompactTag = { label: string; color: string };
 type CompactExpire = { value: string; unit: string };
-
-function clamp01(value: number) {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
-}
 
 function CompactGauge({
   icon,
@@ -201,14 +197,11 @@ function CompactInfoRow({
 
 function HealthBars({
   buckets,
-  max,
   kind,
 }: {
   buckets: PingOverviewBucket[];
-  max: number;
   kind: "latency" | "loss";
 }) {
-  const safeMax = Math.max(1, max);
   const bars = buckets.slice(-HEALTH_BAR_COUNT);
   const containerRef = useRef<HTMLDivElement>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -236,6 +229,7 @@ function HealthBars({
       role="group"
       aria-label={`${kind === "latency" ? "延迟" : "丢包"}历史${activeTooltip ? `，${activeTooltip}` : ""}，使用左右方向键查看`}
       onFocus={() => {
+        if (!supportsFineHover()) return;
         if (selectedIndex == null) selectIndex(bars.length - 1);
       }}
       onBlur={() => {
@@ -258,25 +252,12 @@ function HealthBars({
         </span>
       )}
       {bars.map((bucket, index) => {
-        const hasSamples = bucket.total > 0;
-        const latencyValue = bucket.value ?? 0;
-        const lossValue = bucket.loss ?? 0;
-        const active = kind === "latency" ? bucket.value != null : hasSamples;
-        const height =
-          kind === "latency"
-            ? `${active ? Math.max(26, Math.min(100, (latencyValue / safeMax) * 100)) : 24}%`
-            : `${active ? Math.max(38, Math.min(100, 84 - Math.min(lossValue, 45))) : 24}%`;
-        const color = active
-          ? kind === "latency"
-            ? latencyHeatColor(latencyValue)
-            : lossHeatColor(lossValue)
-          : "var(--progress-bg)";
+        const slot = healthBarSlotModel(bucket, kind);
         const style = {
-          "--compact-health-height": height,
-          "--compact-health-color": color,
-          opacity: active ? 0.94 : 0.42,
+          "--compact-health-height": `${slot.heightFraction * 100}%`,
+          "--compact-health-color": slot.color,
+          opacity: slot.alpha,
         } as CSSProperties;
-        const tooltip = formatHealthBucketTooltip(bucket, kind);
 
         return (
           <span
@@ -285,10 +266,12 @@ function HealthBars({
             style={style}
             data-selected={selectedIndex === index ? "true" : "false"}
             aria-hidden="true"
-            title={tooltip}
-            onMouseEnter={() => setHoveredIndex(index)}
-            onMouseLeave={() => setHoveredIndex(null)}
+            onPointerEnter={(event) => {
+              if (supportsFineHover(event.pointerType)) setHoveredIndex(index);
+            }}
+            onPointerLeave={() => setHoveredIndex(null)}
             onClick={() => {
+              if (!supportsFineHover()) return;
               containerRef.current?.focus({ preventScroll: true });
               setSelectedIndex(index);
             }}
@@ -334,9 +317,15 @@ function CompactHealthItem({
 function CompactNodeHeader({
   node,
   osName,
+  showMerchantLink,
+  merchantLink,
+  showTodayTraffic,
 }: {
   node: CompactNode;
   osName: string;
+  showMerchantLink: boolean;
+  merchantLink?: NodeMerchantLink;
+  showTodayTraffic: boolean;
 }) {
   const detailLabels = nodeDetailLinkLabels(node.name, osName);
   return (
@@ -354,6 +343,15 @@ function CompactNodeHeader({
         </div>
       </div>
       <div className="compact-node-actions">
+        {showMerchantLink && (
+          <MerchantLinkAction
+            link={merchantLink}
+            className="compact-node-detail-link"
+          />
+        )}
+        {showTodayTraffic && (
+          <NodeTodayTrafficPopover uuid={node.uuid} size={14} />
+        )}
         <Link
           to={`/instance/${encodeURIComponent(node.uuid)}`}
           className="compact-node-detail-link"
@@ -455,6 +453,7 @@ function CompactNodeInfoStrip({
   downRate,
   showTrafficTotal,
   showBilling,
+  showCosts,
   showConnections,
   expire,
   expireColor,
@@ -466,6 +465,7 @@ function CompactNodeInfoStrip({
   downRate: ByteRateDisplay;
   showTrafficTotal: boolean;
   showBilling: boolean;
+  showCosts: boolean;
   showConnections: boolean;
   expire: CompactExpire;
   expireColor: string;
@@ -526,7 +526,7 @@ function CompactNodeInfoStrip({
       )}
       {showBilling && (
         <CompactInfoTile
-          label="费用到期"
+          label={showCosts ? "费用到期" : "到期"}
           color="var(--status-success)"
         >
           <CompactInfoRow
@@ -534,11 +534,13 @@ function CompactNodeInfoStrip({
             value={formatCompactExpire(expire)}
             color={expireColor}
           />
-          <CompactInfoRow
-            icon={<CircleDollarSign size={12} strokeWidth={2.2} />}
-            value={renewalPrice || "未填"}
-            color={renewalPrice ? "var(--status-success)" : "var(--text-tertiary)"}
-          />
+          {showCosts && (
+            <CompactInfoRow
+              icon={<CircleDollarSign size={12} strokeWidth={2.2} />}
+              value={renewalPrice || "未填"}
+              color={renewalPrice ? "var(--status-success)" : "var(--text-tertiary)"}
+            />
+          )}
         </CompactInfoTile>
       )}
       {showConnections && (
@@ -565,9 +567,11 @@ function CompactNodeInfoStrip({
 function CompactTrafficBar({
   traffic,
   uptimeLabel,
+  reset,
 }: {
   traffic: TrafficDisplay;
   uptimeLabel: string;
+  reset: TrafficResetDisplay | null;
 }) {
   // 用量非零但极小时,下限填充"一段的 TRAFFIC_SLIVER_RATIO"(段内一道细边),而不是整段——
   // 否则低用量节点(如 0.01%)会被夸张成快 5.6%。fraction 为 0 时保持全灭。
@@ -587,28 +591,16 @@ function CompactTrafficBar({
       title={`流量 · ${traffic.typeLabel} · ${traffic.detail}${uptimeLabel ? ` · ${uptimeLabel}` : ""}`}
     >
       <div className={clsx("compact-node-traffic-body", uptimeLabel && "has-uptime")}>
-        {uptimeLabel ? (
-          <>
-            <span className="compact-node-traffic-label">
-              <Database size={12} strokeWidth={2.1} />
-              <span>流量</span>
-            </span>
-            <div className="compact-node-gauge-track" aria-hidden />
+        <div className="compact-node-traffic-head">
+          <TrafficQuotaLabel remainingLabel={traffic.remainingLabel} reset={reset} />
+          {uptimeLabel ? (
             <span className="compact-node-traffic-uptime">{uptimeLabel}</span>
-            <span className="compact-node-traffic-value">{traffic.detail}</span>
-          </>
-        ) : (
-          <>
-            <div className="compact-node-traffic-head">
-              <span className="compact-node-traffic-label">
-                <Database size={12} strokeWidth={2.1} />
-                <span>流量</span>
-              </span>
-              <span className="compact-node-traffic-value">{traffic.detail}</span>
-            </div>
-            <div className="compact-node-gauge-track" aria-hidden />
-          </>
-        )}
+          ) : (
+            <span className="traffic-quota-usage">{traffic.detail}</span>
+          )}
+        </div>
+        <div className="compact-node-gauge-track" aria-hidden />
+        {uptimeLabel && <span className="compact-node-traffic-value">{traffic.detail}</span>}
       </div>
     </div>
   );
@@ -622,18 +614,34 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
   pingBuckets,
   latencyColor,
   lossColor,
-  hasHomepagePingBinding,
+  hasRealHomepagePingBinding,
+  pingLoading,
+  pingError,
 }: {
   ping: PingOverviewItem;
   pingBuckets: PingOverviewBucket[];
   latencyColor: string;
   lossColor: string;
-  hasHomepagePingBinding: boolean;
+  hasRealHomepagePingBinding: boolean;
+  pingLoading: boolean;
+  pingError: boolean;
 }) {
   // 已绑定但无样本时显示"无样本",未绑定时显示"未配置" —— 见 pingEmptyLabels。
-  const { text: emptyText } = pingEmptyLabels(hasHomepagePingBinding);
+  const { text: emptyText } = pingEmptyLabels(
+    hasRealHomepagePingBinding,
+    pingLoading,
+    pingError,
+  );
   return (
-    <div className="compact-node-bottom">
+    <div
+      className="compact-node-bottom"
+      data-ping-state={ping.loadState ?? "ready"}
+      title={
+        pingError && (ping.lastValue != null || ping.loss != null)
+          ? "首页 Ping 刷新失败，显示上次数据"
+          : undefined
+      }
+    >
       <CompactHealthItem
         icon={<Clock3 size={12} />}
         label="延迟"
@@ -641,7 +649,7 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
         unit={ping.lastValue != null ? "ms" : undefined}
         color={latencyColor}
       >
-        <HealthBars buckets={pingBuckets} max={ping.max} kind="latency" />
+        <HealthBars buckets={pingBuckets} kind="latency" />
       </CompactHealthItem>
       <CompactHealthItem
         icon={<Unplug size={12} />}
@@ -650,7 +658,7 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
         unit={ping.loss != null ? "%" : undefined}
         color={lossColor}
       >
-        <HealthBars buckets={pingBuckets} max={1} kind="loss" />
+        <HealthBars buckets={pingBuckets} kind="loss" />
       </CompactHealthItem>
     </div>
   );
@@ -658,8 +666,12 @@ const CompactNodeHealth = memo(function CompactNodeHealth({
 
 export const CompactNodeCard = memo(function CompactNodeCard({
   uuid,
+  showTodayTraffic = true,
+  showCosts = true,
 }: {
   uuid: string;
+  showTodayTraffic?: boolean;
+  showCosts?: boolean;
 }) {
   const model = useNodeCardModel(uuid, {
     pingBucketCount: HEALTH_BAR_COUNT,
@@ -674,6 +686,7 @@ export const CompactNodeCard = memo(function CompactNodeCard({
   const {
     node,
     traffic,
+    trafficReset,
     trafficTrend,
     ping,
     pingBuckets,
@@ -689,19 +702,28 @@ export const CompactNodeCard = memo(function CompactNodeCard({
     latencyColor,
     lossColor,
     loadFraction,
-    hasHomepagePingBinding,
+    hasRealHomepagePingBinding,
+    pingLoading,
+    pingError,
     osName,
   } = model;
   const showTrafficTotal = themeSettings.isReady && themeSettings.compactShowTrafficTotal;
   const showBilling = themeSettings.isReady && themeSettings.compactShowBilling;
   const showUptime = themeSettings.isReady && themeSettings.compactShowUptime;
   const showConnections = themeSettings.isReady && themeSettings.showConnections;
+  const showMerchantLink = themeSettings.isReady && themeSettings.showMerchantLinks;
   // 开关关闭或节点离线时,完全跳过格式化工作。
   const uptimeLabel = showUptime && !isOffline ? formatCompactUptime(node.uptime) : "";
 
   return (
     <article className={clsx("compact-node-card", isOffline && "is-offline")}>
-      <CompactNodeHeader node={node} osName={osName} />
+      <CompactNodeHeader
+        node={node}
+        osName={osName}
+        showMerchantLink={showMerchantLink}
+        merchantLink={themeSettings.nodeMerchantLinks[node.uuid]}
+        showTodayTraffic={showTodayTraffic}
+      />
       <CompactNodeChips subtitle={subtitle} tags={footerTags} />
       <CompactNodeVitals node={node} loadFraction={loadFraction} />
       <CompactNodeInfoStrip
@@ -711,12 +733,13 @@ export const CompactNodeCard = memo(function CompactNodeCard({
         downRate={downRate}
         showTrafficTotal={showTrafficTotal}
         showBilling={showBilling}
+        showCosts={showCosts}
         showConnections={showConnections}
         expire={expire}
         expireColor={expireColor}
         renewalPrice={renewalPrice}
       />
-      <CompactTrafficBar traffic={traffic} uptimeLabel={uptimeLabel} />
+      <CompactTrafficBar traffic={traffic} uptimeLabel={uptimeLabel} reset={trafficReset} />
       {homepagePingLines.length > 0 ? (
         <MultiPingStatus
           lines={homepagePingLines}
@@ -729,7 +752,9 @@ export const CompactNodeCard = memo(function CompactNodeCard({
           pingBuckets={pingBuckets}
           latencyColor={latencyColor}
           lossColor={lossColor}
-          hasHomepagePingBinding={hasHomepagePingBinding}
+          hasRealHomepagePingBinding={hasRealHomepagePingBinding}
+          pingLoading={pingLoading}
+          pingError={pingError}
         />
       )}
     </article>

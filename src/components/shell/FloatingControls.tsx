@@ -3,10 +3,14 @@ import { AlertTriangle, ChevronLeft, ChevronRight, Grid3x3, LayoutGrid, List, Mo
 import { Link } from "react-router-dom";
 import { usePreferences } from "@/hooks/usePreferences";
 import { useViewMode } from "@/hooks/useViewMode";
-import { useNodeStoreStatus } from "@/hooks/useNode";
+import { useNodeFailureStreak } from "@/hooks/useNode";
 import { useAuth } from "@/hooks/useAuth";
+import { useAdminEntryPath } from "@/hooks/useAdminEntryPath";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
-import type { NodeViewMode } from "@/utils/themeSettings";
+import {
+  shouldShowAdminEntry,
+  type NodeViewMode,
+} from "@/utils/themeSettings";
 import { clsx } from "clsx";
 
 const MetricColorPicker = lazy(() =>
@@ -36,15 +40,17 @@ export function FloatingControls({
   const { appearance, setAppearance } = usePreferences();
   const { mode, nextMode, toggleMode } = useViewMode();
   const { data: me } = useAuth();
+  const adminEntryPath = useAdminEntryPath();
   const themeSettings = useThemeSettings();
-  const { failureStreak } = useNodeStoreStatus();
+  const failureStreak = useNodeFailureStreak();
   const [collapsed, setCollapsed] = useState(true);
   const [colorsOpen, setColorsOpen] = useState(false);
   const [colorsMounted, setColorsMounted] = useState(false);
   const settingsReady = themeSettings.isReady;
-  const showAdmin = settingsReady && themeSettings.enableAdminButton;
   // 主题管理入口与配色取色器都仅对登录管理员开放（配色存后端、全局生效）。
   const loggedIn = Boolean(me?.logged_in);
+  const showAdmin =
+    settingsReady && shouldShowAdminEntry(themeSettings, loggedIn);
   const showThemeManage = loggedIn;
   const showColorPicker = loggedIn;
   const showSyncWarning = failureStreak >= 2;
@@ -148,9 +154,9 @@ export function FloatingControls({
                 <SlidersHorizontal size={16} />
               </Link>
             )}
-            {showAdmin && (
+            {showAdmin && adminEntryPath && (
               <a
-                href="/admin"
+                href={adminEntryPath}
                 aria-label={me?.logged_in ? "管理" : "后台登录"}
                 title={me?.logged_in ? "管理" : "后台登录"}
                 tabIndex={hiddenTabIndex}

@@ -5,11 +5,11 @@ import { CalendarClock, ChevronDown, ChevronLeft, ChevronUp, RefreshCw } from "l
 import { useQuery } from "@tanstack/react-query";
 import { Flag } from "@/components/ui/Flag";
 import { Spinner } from "@/components/ui/Spinner";
-import { useAuth } from "@/hooks/useAuth";
-import { useAllNodeMeta } from "@/hooks/useNode";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
+import { useAuth } from "@/hooks/useAuth";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useHourlyClock } from "@/hooks/useClock";
+import { useVisibleNodes } from "@/hooks/useVisibleNodes";
 import {
   calculateCostSummary,
   formatCnyMoney,
@@ -17,11 +17,12 @@ import {
   getExchangeRates,
 } from "@/utils/cost";
 import { formatBillingCycle } from "@/utils/billing";
-import { collectMatchingNodeUuids } from "@/utils/nodeIdentity";
 import { getExpireDaysRemaining, LONG_TERM_EXPIRE_DAYS } from "@/utils/format";
+import { MOBILE_VIEWPORT_QUERY } from "@/utils/mediaQuery";
 import {
   getRenewalReminders,
 } from "@/utils/renewalReminder";
+import { canViewCosts } from "@/utils/themeSettings";
 
 type AssetDetail = ReturnType<typeof calculateCostSummary>["details"][number];
 type AssetsSortField =
@@ -58,9 +59,7 @@ const MOBILE_SORT_OPTIONS: Array<{ field: AssetsSortField; label: string }> = [
   { field: "expiry", label: "到期" },
 ];
 
-const ASSETS_MOBILE_QUERY = "(max-width: 720px)";
-
-function sortValue(detail: AssetDetail, field: AssetsSortField): number {
+function sortValue(detail: AssetDetail, field: AssetsSortField, now: number): number {
   switch (field) {
     case "price":
       return detail.priceCny;
@@ -71,7 +70,7 @@ function sortValue(detail: AssetDetail, field: AssetsSortField): number {
     case "premiumMonthly":
       return detail.premiumMonthlyCny;
     case "expiry": {
-      const days = getExpireDaysRemaining(detail.expiredAt);
+      const days = getExpireDaysRemaining(detail.expiredAt, now);
       return days == null ? Number.POSITIVE_INFINITY : days;
     }
     default:
@@ -79,8 +78,8 @@ function sortValue(detail: AssetDetail, field: AssetsSortField): number {
   }
 }
 
-function formatCostExpiry(expiredAt: string) {
-  const days = getExpireDaysRemaining(expiredAt);
+function formatCostExpiry(expiredAt: string, now: number) {
+  const days = getExpireDaysRemaining(expiredAt, now);
   if (days == null) return "到期未知";
   if (days > LONG_TERM_EXPIRE_DAYS) return "长期";
   if (days < 0) return "已过期";
@@ -120,25 +119,18 @@ function HeroMoney({ value }: { value: number | null }) {
 export function Assets() {
   const [sortField, setSortField] = useState<AssetsSortField>("weight");
   const [sortDirection, setSortDirection] = useState<AssetsSortDirection>("asc");
-  const isMobileLayout = useMediaQuery(ASSETS_MOBILE_QUERY);
+  const isMobileLayout = useMediaQuery(MOBILE_VIEWPORT_QUERY);
   const now = useHourlyClock();
-  const allNodes = useAllNodeMeta();
-  const { data: me } = useAuth();
   const themeSettings = useThemeSettings();
+  const { data: me, isPending: authPending } = useAuth();
+  const costsVisible =
+    themeSettings.isReady &&
+    !authPending &&
+    canViewCosts(themeSettings, me?.logged_in === true);
+  const assetsEntryEnabled =
+    themeSettings.showCostSummary || themeSettings.showCostSummaryFloatingButton;
   const forceRateRefresh = useRef(false);
-  // 与首页同一可见性口径:后台 hidden 仅登录管理员可见,主题级隐藏对所有人剔除,
-  // auth 未就绪按访客处理(fail-closed)。
-  const hiddenUuids = useMemo(
-    () => collectMatchingNodeUuids(allNodes, themeSettings.hiddenNodes),
-    [allNodes, themeSettings.hiddenNodes],
-  );
-  const nodes = useMemo(
-    () =>
-      allNodes.filter(
-        (node) => (me?.logged_in === true || !node.hidden) && !hiddenUuids.has(node.uuid),
-      ),
-    [allNodes, me?.logged_in, hiddenUuids],
-  );
+  const nodes = useVisibleNodes();
   // 资产详情页是风险核对入口：这里始终按真实到期数据展示，不读取首页的关闭/稍后偏好。
   const renewalReminders = useMemo(() => getRenewalReminders(nodes, now), [nodes, now]);
   const renewalByUuid = useMemo(
@@ -153,12 +145,12 @@ export function Assets() {
       return getExchangeRates(themeSettings.costRateApiUrl, { signal, ignoreCache });
     },
     staleTime: 60 * 60 * 1000,
-    enabled: themeSettings.isReady && nodes.length > 0,
+    enabled: costsVisible && assetsEntryEnabled && nodes.length > 0,
     retry: 1,
   });
   const summary = useMemo(
     () =>
-      rateQuery.data
+      costsVisible && rateQuery.data
         ? calculateCostSummary(
             nodes,
             themeSettings.costIgnoredNodes,
@@ -167,19 +159,23 @@ export function Assets() {
             now,
           )
         : null,
-    [nodes, now, themeSettings.costIgnoredNodes, themeSettings.costPremiums, rateQuery.data],
+    [costsVisible, nodes, now, themeSettings.costIgnoredNodes, themeSettings.costPremiums, rateQuery.data],
   );
   const detailRows = useMemo(() => {
-    const rows = summary?.details.slice() ?? [];
     const direction = sortDirection === "asc" ? 1 : -1;
-    return rows.sort((a, b) => {
-      if (a.counted !== b.counted) return a.counted ? -1 : 1;
+    // 排序键先算好,避免比较器里 O(n log n) 次重复解析到期日。
+    const rows = (summary?.details ?? []).map((detail) => ({
+      detail,
+      key: sortValue(detail, sortField, now),
+    }));
+    rows.sort((a, b) => {
+      if (a.detail.counted !== b.detail.counted) return a.detail.counted ? -1 : 1;
       return (
-        (sortValue(a, sortField) - sortValue(b, sortField)) * direction ||
-        a.name.localeCompare(b.name, "zh-CN")
+        (a.key - b.key) * direction || a.detail.name.localeCompare(b.detail.name, "zh-CN")
       );
     });
-  }, [sortDirection, sortField, summary]);
+    return rows.map(({ detail }) => detail);
+  }, [now, sortDirection, sortField, summary]);
   const exchangeRateRows = useMemo(() => {
     if (!rateQuery.data?.rates.CNY) return [];
     const rates = rateQuery.data.rates;
@@ -197,7 +193,7 @@ export function Assets() {
     }
   };
 
-  if (!themeSettings.isReady) {
+  if (!themeSettings.isReady || authPending) {
     return (
       <div className="flex h-[60vh] items-center justify-center">
         <Spinner size={24} />
@@ -205,8 +201,12 @@ export function Assets() {
     );
   }
 
+  if (!costsVisible) {
+    return <Navigate to="/" replace />;
+  }
+
   // 两个入口都关闭 = 站长不想暴露资产信息,直连 URL 一并回首页。
-  if (!themeSettings.showCostSummary && !themeSettings.showCostSummaryFloatingButton) {
+  if (!assetsEntryEnabled) {
     return <Navigate to="/" replace />;
   }
 
@@ -433,11 +433,11 @@ export function Assets() {
                               data-tone={renewalTone}
                               title={renewalLabel}
                             >
-                              <span>{formatCostExpiry(detail.expiredAt)}</span>
+                              <span>{formatCostExpiry(detail.expiredAt, now)}</span>
                               <small>{renewalLabel}</small>
                             </span>
                           ) : (
-                            formatCostExpiry(detail.expiredAt)
+                            formatCostExpiry(detail.expiredAt, now)
                           )}
                         </td>
                         </tr>
@@ -504,7 +504,7 @@ export function Assets() {
                           className="cost-summary-expire-label"
                           data-tone={renewalTone}
                         >
-                          {formatCostExpiry(detail.expiredAt)}
+                          {formatCostExpiry(detail.expiredAt, now)}
                           {renewalLabel && <small>{renewalLabel}</small>}
                         </span>
                       </div>

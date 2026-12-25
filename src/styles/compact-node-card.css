@@ -70,12 +70,6 @@
   color: color-mix(in srgb, var(--status-offline) 72%, var(--text-primary) 28%);
 }
 
-.compact-node-title:focus-visible,
-.compact-node-detail-link:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
-
 .compact-node-subtitle {
   display: inline-flex;
   width: fit-content;
@@ -307,7 +301,7 @@
 
 .compact-node-traffic-head {
   display: flex;
-  grid-column: 1;
+  grid-column: 1 / -1;
   grid-row: 1;
   min-width: 0;
   align-items: baseline;
@@ -330,28 +324,6 @@
       var(--progress-bg) 100%
     ),
     var(--traffic-heat-spectrum);
-}
-
-.compact-node-traffic-label {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 5px;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 660;
-  line-height: 1.15;
-}
-
-.compact-node-traffic-label svg {
-  flex: 0 0 auto;
-  color: var(--compact-gauge-color);
-}
-
-.compact-node-traffic-body.has-uptime > .compact-node-traffic-label {
-  grid-column: 1;
-  grid-row: 1;
-  align-self: center;
 }
 
 .compact-node-traffic-uptime {
@@ -590,16 +562,25 @@
     transform 150ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-.compact-node-health-bar:hover,
-.compact-node-health-bar[data-selected="true"] {
-  filter: saturate(1.14) brightness(1.04);
-  opacity: 1 !important;
-  outline: none;
-  transform: scaleY(1.55);
+@media (any-hover: hover) and (any-pointer: fine) {
+  .compact-node-health-bar:hover,
+  .compact-node-health-bar[data-selected="true"] {
+    filter: saturate(1.14) brightness(1.04);
+    opacity: 1 !important;
+    outline: none;
+    transform: scaleY(1.55);
+  }
+
+  .compact-node-health-bars:hover .compact-node-health-bar:not(:hover):not([data-selected="true"]) {
+    opacity: 0.54 !important;
+  }
 }
 
-.compact-node-health-bars:hover .compact-node-health-bar:not(:hover):not([data-selected="true"]) {
-  opacity: 0.54 !important;
+@media (any-hover: none) {
+  .compact-node-health-tooltip,
+  .node-health-hover-tooltip {
+    display: none;
+  }
 }
 
 @keyframes compact-health-tooltip-in {
@@ -635,10 +616,6 @@
 
   .compact-node-chip-row {
     gap: 4px;
-  }
-
-  .compact-node-info-strip {
-    gap: 5px;
   }
 
   .compact-node-info-tile {

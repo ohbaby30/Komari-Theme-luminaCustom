@@ -1,4 +1,4 @@
-import { memo, type CSSProperties, type ReactNode } from "react";
+import { memo, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowDown,
@@ -14,12 +14,22 @@ import {
 import { clsx } from "clsx";
 import { Flag } from "@/components/ui/Flag";
 import { OsLogo } from "@/components/ui/OsLogo";
-
+import { NodeTodayTrafficPopover } from "./NodeTodayTrafficPopover";
+import { MerchantLinkAction } from "./MerchantLinkAction";
+import { HealthBucketTooltip } from "./HealthBucketTooltip";
 import { useNodeCardModel } from "@/hooks/useNodeCardModel";
-import { usePreferences } from "@/hooks/usePreferences";
-import { latencyHeatColor, lossHeatColor, speedRateColor } from "@/utils/metricTone";
-import { joinTagTitle, nodeDetailLinkLabels, pingEmptyLabels } from "./nodeCardShared";
+import { useThemeSettings } from "@/hooks/useThemeSettings";
+import { speedRateColor } from "@/utils/metricTone";
+import { supportsFineHover } from "@/utils/mediaQuery";
+import {
+  healthBarSlotModel,
+  joinTagTitle,
+  nodeDetailLinkLabels,
+  pingEmptyLabels,
+} from "./nodeCardShared";
+import { formatHealthBucketTooltip } from "./pingBucketText";
 import { formatBytes, type ByteRateDisplay } from "@/utils/format";
+import type { NodeMerchantLink } from "@/utils/merchantLinks";
 import type { NodeInfo, NodeMetrics, PingOverviewItem, PingOverviewBucket } from "@/types/komari";
 
 // 迷你卡固定为巡检布局，不跟随紧凑卡的可选指标开关；数据仍走共享模型。
@@ -28,7 +38,19 @@ const HEALTH_BAR_COUNT = 24;
 type MiniNode = NodeInfo & NodeMetrics;
 type MiniTag = { label: string; color: string };
 
-function MiniHeader({ node, osName }: { node: MiniNode; osName: string }) {
+function MiniHeader({
+  node,
+  osName,
+  showMerchantLink,
+  merchantLink,
+  showTodayTraffic,
+}: {
+  node: MiniNode;
+  osName: string;
+  showMerchantLink: boolean;
+  merchantLink?: NodeMerchantLink;
+  showTodayTraffic: boolean;
+}) {
   const detailLabels = nodeDetailLinkLabels(node.name, osName);
   const detailHref = `/instance/${encodeURIComponent(node.uuid)}`;
   return (
@@ -37,6 +59,14 @@ function MiniHeader({ node, osName }: { node: MiniNode; osName: string }) {
       <Link to={detailHref} className="mini-node-title" title={node.name}>
         {node.name}
       </Link>
+      {showMerchantLink && (
+        <MerchantLinkAction
+          link={merchantLink}
+          className="mini-node-os"
+          size={13}
+        />
+      )}
+      {showTodayTraffic && <NodeTodayTrafficPopover uuid={node.uuid} size={13} />}
       <Link
         to={detailHref}
         className="mini-node-os"
@@ -109,7 +139,7 @@ function MiniMetricBar({
   };
 
   return (
-    <div className="metric-item mini-metric-item">
+    <div className="metric-item">
       <div className="mini-metric-head">
         <span className="mini-metric-label">
           {icon}
@@ -245,75 +275,91 @@ function MiniFlow({
 function MiniHealthBars({
   buckets,
   kind,
-  max,
 }: {
   buckets: PingOverviewBucket[];
   kind: "latency" | "loss";
-  max?: number;
 }) {
   const width = Math.max(1, buckets.length * 4 - 1);
-  const safeMax = max && max > 0 ? max : 1;
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const hoveredBucket = hoveredIndex == null ? null : (buckets[hoveredIndex] ?? null);
+  const tooltip = hoveredBucket ? formatHealthBucketTooltip(hoveredBucket, kind) : null;
 
   return (
-    <svg
-      className="mini-health-bars"
-      viewBox={`0 0 ${width} 16`}
-      preserveAspectRatio="none"
-      aria-hidden
-    >
-      {buckets.map((bucket, index) => {
-        const latency = bucket.value;
-        const hasLatency = latency != null && Number.isFinite(latency) && latency >= 0;
-        const loss = bucket.loss;
-        const hasLoss = loss != null && Number.isFinite(loss) && bucket.total > 0;
-        const active = kind === "latency" ? hasLatency : hasLoss;
-        const barHeight =
-          kind === "latency"
-            ? 16 * (hasLatency ? Math.max(0.2, Math.min(1, latency / safeMax)) : 0.25)
-            : 16 * (hasLoss ? Math.max(0.2, Math.min(1, 1 - Math.min(loss, 100) / 100)) : 0.25);
-        const tone =
-          kind === "latency"
-            ? hasLatency
-              ? latencyHeatColor(latency)
-              : "var(--progress-bg)"
-            : hasLoss
-              ? lossHeatColor(loss)
-              : "var(--progress-bg)";
+    <div className="mini-health-chart-wrap">
+      <svg
+        className="mini-health-bars"
+        viewBox={`0 0 ${width} 16`}
+        preserveAspectRatio="none"
+        aria-hidden
+        onPointerMove={(event) => {
+          if (!supportsFineHover(event.pointerType)) {
+            setHoveredIndex(null);
+            return;
+          }
+          const rect = event.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0 || buckets.length === 0) return;
+          const ratio = (event.clientX - rect.left) / rect.width;
+          setHoveredIndex(Math.max(0, Math.min(buckets.length - 1, Math.floor(ratio * buckets.length))));
+        }}
+        onPointerLeave={() => setHoveredIndex(null)}
+      >
+        {buckets.map((bucket, index) => {
+          const slot = healthBarSlotModel(bucket, kind);
+          const barHeight = 16 * slot.heightFraction;
 
-        return (
-          <rect
-            key={bucket.index}
-            x={index * 4}
-            y={16 - barHeight}
-            width="3"
-            height={barHeight}
-            rx="1.25"
-            fill={tone}
-            opacity={active ? 0.94 : 0.48}
-          />
-        );
-      })}
-    </svg>
+          return (
+            <rect
+              key={bucket.index}
+              className="mini-health-bar"
+              x={index * 4}
+              y={16 - barHeight}
+              width="3"
+              height={barHeight}
+              rx="1.25"
+              fill={slot.color}
+              opacity={slot.alpha}
+            />
+          );
+        })}
+      </svg>
+      <HealthBucketTooltip text={tooltip} index={hoveredIndex} count={buckets.length} />
+    </div>
   );
 }
 
-// 延迟/丢包必显；mini 使用无监听的内联 SVG，避免每张卡创建 Canvas 与观察器。
+// 延迟/丢包必显；mini 使用内联 SVG，避免每张卡创建 Canvas 与观察器。
 const MiniHealth = memo(function MiniHealth({
   ping,
   pingBuckets,
   latencyColor,
   lossColor,
-  hasHomepagePingBinding,
+  hasRealHomepagePingBinding,
+  pingLoading,
+  pingError,
 }: {
   ping: PingOverviewItem;
   pingBuckets: PingOverviewBucket[];
   latencyColor: string;
   lossColor: string;
-  hasHomepagePingBinding: boolean;
+  hasRealHomepagePingBinding: boolean;
+  pingLoading: boolean;
+  pingError: boolean;
 }) {
-  const { text: emptyText } = pingEmptyLabels(hasHomepagePingBinding);
+  const { text: emptyText } = pingEmptyLabels(
+    hasRealHomepagePingBinding,
+    pingLoading,
+    pingError,
+  );
   return (
-    <div className="mini-node-health">
+    <div
+      className="mini-node-health"
+      data-ping-state={ping.loadState ?? "ready"}
+      title={
+        pingError && (ping.lastValue != null || ping.loss != null)
+          ? "首页 Ping 刷新失败，显示上次数据"
+          : undefined
+      }
+    >
       <div className="mini-node-health-item">
         <div className="mini-node-health-head">
           <span className="mini-node-health-label">
@@ -331,7 +377,7 @@ const MiniHealth = memo(function MiniHealth({
             )}
           </strong>
         </div>
-        <MiniHealthBars kind="latency" max={ping.max} buckets={pingBuckets} />
+        <MiniHealthBars kind="latency" buckets={pingBuckets} />
       </div>
       <div className="mini-node-health-item">
         <div className="mini-node-health-head">
@@ -356,11 +402,19 @@ const MiniHealth = memo(function MiniHealth({
   );
 });
 
-export const MiniNodeCard = memo(function MiniNodeCard({ uuid }: { uuid: string }) {
-  const { resolvedAppearance } = usePreferences();
+export const MiniNodeCard = memo(function MiniNodeCard({
+  uuid,
+  showTodayTraffic = true,
+  showCosts = true,
+}: {
+  uuid: string;
+  showTodayTraffic?: boolean;
+  showCosts?: boolean;
+}) {
   const model = useNodeCardModel(uuid, {
     pingBucketCount: HEALTH_BAR_COUNT,
   });
+  const themeSettings = useThemeSettings();
 
   if (!model.node) {
     return <article className="mini-node-card animate-pulse" aria-busy />;
@@ -377,18 +431,27 @@ export const MiniNodeCard = memo(function MiniNodeCard({ uuid }: { uuid: string 
     loadFraction,
     upRate,
     downRate,
-    hasHomepagePingBinding,
+    hasRealHomepagePingBinding,
+    pingLoading,
+    pingError,
     isOffline,
     osName,
   } = model;
+  const showMerchantLink = themeSettings.isReady && themeSettings.showMerchantLinks;
 
   return (
-    <article
-      className={clsx("mini-node-card", isOffline && "is-offline")}
-      data-appearance={resolvedAppearance}
-    >
-      <MiniHeader node={node} osName={osName} />
-      <MiniChips tags={footerTags} renewalPrice={renewalPrice} />
+    <article className={clsx("mini-node-card", isOffline && "is-offline")}>
+      <MiniHeader
+        node={node}
+        osName={osName}
+        showMerchantLink={showMerchantLink}
+        merchantLink={themeSettings.nodeMerchantLinks[node.uuid]}
+        showTodayTraffic={showTodayTraffic}
+      />
+      <MiniChips
+        tags={footerTags}
+        renewalPrice={showCosts ? renewalPrice : null}
+      />
       <MiniVitals node={node} loadFraction={loadFraction} />
       <MiniFlow node={node} upRate={upRate} downRate={downRate} />
       <MiniHealth
@@ -396,7 +459,9 @@ export const MiniNodeCard = memo(function MiniNodeCard({ uuid }: { uuid: string 
         pingBuckets={pingBuckets}
         latencyColor={latencyColor}
         lossColor={lossColor}
-        hasHomepagePingBinding={hasHomepagePingBinding}
+        hasRealHomepagePingBinding={hasRealHomepagePingBinding}
+        pingLoading={pingLoading}
+        pingError={pingError}
       />
     </article>
   );

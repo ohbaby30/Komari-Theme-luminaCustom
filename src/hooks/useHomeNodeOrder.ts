@@ -33,6 +33,10 @@ export function useHomeNodeOrder({
 }: Params): HomeNodeSummary[] {
   const ringRef = useRef<Map<string, number[]>>(new Map());
   const nodesRef = useRef(nodes);
+  const membershipKey = useMemo(
+    () => (field === "speed" ? nodes.map((node) => node.uuid).sort().join("\0") : ""),
+    [field, nodes],
+  );
   useEffect(() => {
     if (field !== "speed") {
       if (ringRef.current.size) ringRef.current.clear();
@@ -43,6 +47,10 @@ export function useHomeNodeOrder({
     const seen = new Set<string>();
     for (const node of nodes) {
       seen.add(node.uuid);
+      if (node.online !== true) {
+        ring.delete(node.uuid);
+        continue;
+      }
       const total = (node.netUp || 0) + (node.netDown || 0);
       const arr = ring.get(node.uuid);
       if (arr) {
@@ -106,7 +114,7 @@ export function useHomeNodeOrder({
     recompute();
     const id = window.setInterval(recompute, HOME_SPEED_RESORT_INTERVAL_MS);
     return () => window.clearInterval(id);
-  }, [field, direction]);
+  }, [field, direction, membershipKey]);
 
   const speedOrder = useMemo(
     () => (field === "speed" ? reconcileSpeedOrder(nodes, speedUuids) : null),

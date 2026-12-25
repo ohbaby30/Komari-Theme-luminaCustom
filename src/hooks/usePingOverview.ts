@@ -1,22 +1,29 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { useAuth } from "@/hooks/useAuth";
-import { useAllNodeMeta, useVisibleNodeUuids } from "@/hooks/useNode";
+import { useMinuteClock } from "@/hooks/useClock";
+import { useVisibleNodeUuids } from "@/hooks/useNode";
+import { useHiddenNodeUuids } from "@/hooks/useVisibleNodes";
 import { useThemeSettings } from "@/hooks/useThemeSettings";
-import { getPingOverview } from "@/services/api";
+import {
+  getPingOverview,
+  getPingOverviewStats,
+  prewarmPingOverviewDependencies,
+} from "@/services/api";
 import type {
   HomepagePingLine,
   PingOverviewBucket,
   PingOverviewItem,
+  PingOverviewTaskLoadState,
   PingRecord,
   PingTaskStats,
 } from "@/types/komari";
 import { withTimeoutSignal } from "@/utils/abort";
-import { collectMatchingNodeUuids } from "@/utils/nodeIdentity";
 import { toTimestamp } from "@/utils/timestamp";
 import { resolvePingSampleCounts } from "@/utils/pingMetrics";
 import {
   hasHomepageMultiPingTasks,
   resolveHomepagePingSelections,
+  type HomepageMultiPingNodeTaskIds,
   type HomepagePingTaskBindings,
 } from "@/utils/pingTasks";
 import type { NodeViewMode } from "@/utils/themeSettings";
@@ -31,6 +38,7 @@ const MAX_VISIBLE_HOMEPAGE_PING_BUCKETS = 24;
 const EMPTY_PING: PingOverviewItem = {
   client: "",
   isAssigned: false,
+  loadState: "pending",
   lastValue: null,
   samples: [],
   max: 1,
@@ -39,27 +47,34 @@ const EMPTY_PING: PingOverviewItem = {
 const EMPTY_PING_LINES: HomepagePingLine[] = [];
 const EMPTY_PING_BUCKETS: PingOverviewBucket[] = [];
 const EMPTY_TASK_IDS: number[] = [];
-const EMPTY_BINDINGS: HomepagePingTaskBindings = {};
+const EMPTY_NODE_MULTI_TASK_IDS: HomepageMultiPingNodeTaskIds = {};
 
-export type HomepagePingRequestMode = "single" | "multi";
+type HomepagePingRequestMode = "single" | "multi";
 
 export function resolveHomepagePingRequestMode(
   viewMode: NodeViewMode,
   multiPingEnabled: boolean,
   multiTaskIds: number[],
+  nodeMultiTaskIds: HomepageMultiPingNodeTaskIds = {},
 ): HomepagePingRequestMode {
   return (viewMode === "large" || viewMode === "compact") &&
     multiPingEnabled &&
-    hasHomepageMultiPingTasks(multiTaskIds)
+    (hasHomepageMultiPingTasks(multiTaskIds) ||
+      Object.keys(nodeMultiTaskIds).length > 0)
     ? "multi"
     : "single";
 }
 
-interface PingOverviewMapResult {
+export interface PingOverviewMapResult {
   assignmentKey: string;
   intervalMs: number;
   singleItems: Map<string, PingOverviewItem>;
   multiLines: Map<string, HomepagePingLine[]>;
+  successfulTaskIds: number[];
+  failedTaskIds: number[];
+  pendingTaskIds: number[];
+  /** 进度提交时仅包含本次被任务状态/数据更新影响的节点。 */
+  changedUuids?: string[];
 }
 
 type Listener = () => void;
@@ -78,14 +93,6 @@ function normalizeRefreshInterval(seconds: number | null | undefined) {
 function normalizeVisibleUuids(uuids: string[]) {
   return Array.from(new Set(uuids.filter(Boolean))).sort((left, right) =>
     left.localeCompare(right),
-  );
-}
-
-function stringifyBindings(bindings: HomepagePingTaskBindings) {
-  return JSON.stringify(
-    Object.entries(bindings)
-      .map(([taskId, clients]) => [taskId, [...clients].sort((left, right) => left.localeCompare(right))])
-      .sort(([left], [right]) => Number(left) - Number(right)),
   );
 }
 
@@ -114,6 +121,7 @@ function equalPingItem(a: PingOverviewItem | undefined, b: PingOverviewItem | un
   return (
     a.client === b.client &&
     a.isAssigned === b.isAssigned &&
+    a.loadState === b.loadState &&
     a.lastValue === b.lastValue &&
     a.metricIntervalMs === b.metricIntervalMs &&
     a.max === b.max &&
@@ -203,7 +211,7 @@ export function buildPingOverviewItems(
         (latestRecord && latestRecord.value >= 0 ? latestRecord.value : null),
       metricIntervalMs,
       samples,
-      max: serverStats?.max ?? max,
+      max: serverStats?.max != null && serverStats.max > 0 ? serverStats.max : max,
       loss:
         serverStats?.loss ??
         (lossStats?.total ? (lossStats.lost / lossStats.total) * 100 : null),
@@ -220,8 +228,51 @@ function buildAssignmentKey(selectedTaskIdsByClient: Map<string, number[]>) {
     .join("|");
 }
 
+function resolvePingAssignmentKey(
+  clientUuids: string[],
+  bindings: HomepagePingTaskBindings,
+  multiTaskIds: number[],
+  nodeMultiTaskIds: HomepageMultiPingNodeTaskIds = {},
+) {
+  const normalizedUuids = normalizeVisibleUuids(clientUuids);
+  const {
+    singleTaskIdsByClient,
+    multiTaskIdsByClient,
+    requestedTaskIdsByClient,
+  } = resolveHomepagePingSelections(
+    normalizedUuids,
+    bindings,
+    multiTaskIds,
+    nodeMultiTaskIds,
+  );
+  const selectedTaskIds = new Set(
+    Array.from(requestedTaskIdsByClient.values()).flat(),
+  );
+  if (selectedTaskIds.size === 0) return "";
+  return [
+    `single:${buildAssignmentKey(singleTaskIdsByClient)}`,
+    `multi:${buildAssignmentKey(multiTaskIdsByClient)}`,
+  ].join("|");
+}
+
 // 限制 RPC 与兼容接口组成的整条回退链，避免一次刷新长期占住轮询。
 const PING_REQUEST_TIMEOUT_MS = 35_000;
+const PING_CACHE_STORAGE_KEY = "komari:lumina-plus:homepage-ping:v1";
+const PING_CACHE_TTL_MS = 5 * 60_000;
+
+interface PingOverviewCachePayload {
+  version: 1;
+  savedAt: number;
+  assignmentKey: string;
+  intervalMs: number;
+  singleItems: Array<[string, PingOverviewItem]>;
+  multiLines: Array<[string, HomepagePingLine[]]>;
+}
+
+export interface PersistablePingOverviewData {
+  singleItems: Array<[string, PingOverviewItem]>;
+  multiLines: Array<[string, HomepagePingLine[]]>;
+}
 
 interface PreviousPingOverview {
   assignmentKey: string;
@@ -229,10 +280,14 @@ interface PreviousPingOverview {
   multiLines: ReadonlyMap<string, HomepagePingLine[]>;
 }
 
-function assignedEmptyPing(client: string): PingOverviewItem {
+function assignedEmptyPing(
+  client: string,
+  loadState: PingOverviewTaskLoadState = "pending",
+): PingOverviewItem {
   return {
     client,
     isAssigned: true,
+    loadState,
     lastValue: null,
     samples: [],
     max: 1,
@@ -244,12 +299,35 @@ function assignedEmptyLine(
   client: string,
   taskId: number,
   taskName = `任务 #${taskId}`,
+  loadState: PingOverviewTaskLoadState = "pending",
 ): HomepagePingLine {
   return {
     taskId,
     taskName,
-    ...assignedEmptyPing(client),
+    ...assignedEmptyPing(client, loadState),
   };
+}
+
+function mergePingOverviewStats(
+  taskId: number,
+  entityIds: string[],
+  localStats: PingTaskStats[] | undefined,
+  batchedStats: PingTaskStats[],
+) {
+  const allowedClients = new Set(entityIds);
+  const merged = new Map<string, PingTaskStats>();
+  for (const stat of localStats ?? []) {
+    if (stat.taskId === taskId && allowedClients.has(stat.client)) {
+      merged.set(stat.client, stat);
+    }
+  }
+  // 批量接口包含更完整的分位数与标准差，应覆盖 records 本地推导出的同节点统计。
+  for (const stat of batchedStats) {
+    if (stat.taskId === taskId && allowedClients.has(stat.client)) {
+      merged.set(stat.client, stat);
+    }
+  }
+  return [...merged.values()];
 }
 
 export async function buildPingOverviewMap(
@@ -260,6 +338,9 @@ export async function buildPingOverviewMap(
   signal?: AbortSignal,
   previous?: PreviousPingOverview,
   loadOverview: typeof getPingOverview = getPingOverview,
+  loadStats?: typeof getPingOverviewStats,
+  onProgress?: (result: PingOverviewMapResult) => void,
+  nodeMultiTaskIds: HomepageMultiPingNodeTaskIds = {},
 ): Promise<PingOverviewMapResult> {
   const normalizedUuids = normalizeVisibleUuids(clientUuids);
   if (normalizedUuids.length === 0) {
@@ -268,6 +349,9 @@ export async function buildPingOverviewMap(
       intervalMs: DEFAULT_PING_REFRESH_INTERVAL,
       singleItems: new Map<string, PingOverviewItem>(),
       multiLines: new Map<string, HomepagePingLine[]>(),
+      successfulTaskIds: [],
+      failedTaskIds: [],
+      pendingTaskIds: [],
     };
   }
 
@@ -279,6 +363,7 @@ export async function buildPingOverviewMap(
     normalizedUuids,
     bindings,
     multiTaskIds,
+    nodeMultiTaskIds,
   );
   const selectedTaskIds = Array.from(
     new Set(Array.from(requestedTaskIdsByClient.values()).flat()),
@@ -294,103 +379,269 @@ export async function buildPingOverviewMap(
       intervalMs: DEFAULT_PING_REFRESH_INTERVAL,
       singleItems: new Map<string, PingOverviewItem>(),
       multiLines: new Map<string, HomepagePingLine[]>(),
+      successfulTaskIds: [],
+      failedTaskIds: [],
+      pendingTaskIds: [],
     };
   }
 
-  const overviewResults = await Promise.allSettled(
-    selectedTaskIds.map((taskId) =>
-      withTimeoutSignal(
-        async (requestSignal) => {
-          const entityIds = normalizedUuids.filter(
-            (uuid) => requestedTaskIdsByClient.get(uuid)?.includes(taskId),
-          );
-          return {
-            taskId,
-            overview: await loadOverview(hours, taskId, {
-              signal: requestSignal,
-              entityIds,
-            }),
-          };
-        },
-        PING_REQUEST_TIMEOUT_MS,
-        signal,
-      ),
-    ),
-  );
+  type LoadedPingOverviewTask = {
+    taskId: number;
+    entityIds: string[];
+    overview: Awaited<ReturnType<typeof getPingOverview>>;
+  };
 
   const itemsByTask = new Map<number, Map<string, PingOverviewItem>>();
   const taskNames = new Map<number, string>();
+  const assignedClientsByTask = new Map<number, Set<string>>();
   const successfulTaskIds = new Set<number>();
-  const refreshIntervals: number[] = [];
+  const failedTaskIds = new Set<number>();
+  const taskStates = new Map<number, PingOverviewTaskLoadState>(
+    selectedTaskIds.map((taskId) => [taskId, "pending"]),
+  );
+  const refreshIntervals = new Map<number, number>();
+  const loadedByTask = new Map<number, LoadedPingOverviewTask>();
+  let batchedStats: PingTaskStats[] = [];
 
-  for (const result of overviewResults) {
-    if (result.status !== "fulfilled") {
-      continue;
-    }
-
-    const {
-      taskId,
-      overview: { records, tasks, stats, intervalSeconds },
-    } = result.value;
-    successfulTaskIds.add(taskId);
-    const taskName =
-      tasks.find((task) => task.id === taskId)?.name ||
-      stats?.find((stat) => stat.taskId === taskId)?.name;
-    if (taskName) taskNames.set(taskId, taskName);
-    itemsByTask.set(
-      taskId,
-      buildPingOverviewItems(taskId, records, stats, intervalSeconds),
-    );
-
-    const taskInterval = tasks.find((task) => task.id === taskId)?.interval;
-    refreshIntervals.push(normalizeRefreshInterval(taskInterval));
-  }
-
+  // 结果 Map 只初始化一次。后续任务完成时通过反向索引更新受影响的节点，
+  // 避免每个任务都重新遍历全部节点并重建占位对象。
   const singleItems = new Map<string, PingOverviewItem>();
+  const multiLines = new Map<string, HomepagePingLine[]>();
+  const singleUuidsByTask = new Map<number, string[]>();
+  const multiUuidsByTask = new Map<number, string[]>();
+  const changedUuids = new Set<string>();
+  const hasPrevious = previous?.assignmentKey === assignmentKey;
+
+  const addTaskUuid = (index: Map<number, string[]>, taskId: number, uuid: string) => {
+    const uuids = index.get(taskId);
+    if (uuids) uuids.push(uuid);
+    else index.set(taskId, [uuid]);
+  };
+
   for (const [uuid, taskIds] of singleTaskIdsByClient) {
     const taskId = taskIds[0];
     if (taskId == null) continue;
-    const previousItem =
-      previous?.assignmentKey === assignmentKey
-        ? previous.singleItems.get(uuid)
-        : undefined;
-    if (!successfulTaskIds.has(taskId)) {
-      singleItems.set(uuid, previousItem ?? assignedEmptyPing(uuid));
-      continue;
-    }
+    addTaskUuid(singleUuidsByTask, taskId, uuid);
+    const previousItem = hasPrevious ? previous?.singleItems.get(uuid) : undefined;
+    const taskState = taskStates.get(taskId) ?? "pending";
+    const displayState = taskState === "pending" && previousItem
+      ? (previousItem.loadState ?? "ready")
+      : taskState;
     singleItems.set(
       uuid,
-      itemsByTask.get(taskId)?.get(uuid) ?? assignedEmptyPing(uuid),
+      previousItem ? { ...previousItem, loadState: displayState } : assignedEmptyPing(uuid, displayState),
     );
+    changedUuids.add(uuid);
   }
 
-  const multiLines = new Map<string, HomepagePingLine[]>();
   for (const [uuid, taskIds] of multiTaskIdsByClient) {
-    const previousLines =
-      previous?.assignmentKey === assignmentKey
-        ? previous.multiLines.get(uuid)
-        : undefined;
-    const clientLines = taskIds.map((taskId) => {
+    const previousLines = hasPrevious ? previous?.multiLines.get(uuid) : undefined;
+    const lines = taskIds.map((taskId) => {
+      addTaskUuid(multiUuidsByTask, taskId, uuid);
       const previousLine = previousLines?.find((line) => line.taskId === taskId);
-      if (!successfulTaskIds.has(taskId)) {
-        return previousLine ?? assignedEmptyLine(uuid, taskId);
-      }
-      const taskName = taskNames.get(taskId) ?? previousLine?.taskName ?? `任务 #${taskId}`;
-      const item = itemsByTask.get(taskId)?.get(uuid) ?? assignedEmptyPing(uuid);
-      return { taskId, taskName, ...item };
+      const taskState = taskStates.get(taskId) ?? "pending";
+      const displayState = taskState === "pending" && previousLine
+        ? (previousLine.loadState ?? "ready")
+        : taskState;
+      return previousLine
+        ? { ...previousLine, loadState: displayState }
+        : assignedEmptyLine(uuid, taskId, undefined, displayState);
     });
-    multiLines.set(uuid, clientLines);
+    multiLines.set(uuid, lines);
+    changedUuids.add(uuid);
   }
 
-  return {
+  const resolveLoadedItem = (uuid: string, taskId: number) => {
+    const assignedClients = assignedClientsByTask.get(taskId);
+    if (assignedClients && !assignedClients.has(uuid)) {
+      return {
+        ...assignedEmptyPing(uuid, "ready"),
+        isAssigned: false,
+      };
+    }
+    return itemsByTask.get(taskId)?.get(uuid) ?? assignedEmptyPing(uuid, "ready");
+  };
+
+  const updateSingleItem = (uuid: string, taskId: number) => {
+    const current = singleItems.get(uuid);
+    if (!current) return;
+    const taskState = taskStates.get(taskId) ?? "pending";
+    const displayState = taskState === "pending" ? (current.loadState ?? "ready") : taskState;
+    const next = successfulTaskIds.has(taskId)
+      ? {
+          ...resolveLoadedItem(uuid, taskId),
+          loadState: "ready" as const,
+        }
+      : { ...current, loadState: displayState };
+    if (!equalPingItem(current, next)) {
+      singleItems.set(uuid, next);
+      changedUuids.add(uuid);
+    }
+  };
+
+  const updateMultiLine = (uuid: string, taskId: number) => {
+    const taskIds = multiTaskIdsByClient.get(uuid);
+    const lines = multiLines.get(uuid);
+    if (!taskIds || !lines) return;
+    const index = taskIds.indexOf(taskId);
+    if (index < 0) return;
+    const current = lines[index];
+    if (!current) return;
+    const taskState = taskStates.get(taskId) ?? "pending";
+    const displayState = taskState === "pending" ? (current.loadState ?? "ready") : taskState;
+    const next = successfulTaskIds.has(taskId)
+      ? {
+          taskId,
+          taskName: taskNames.get(taskId) ?? current.taskName ?? `任务 #${taskId}`,
+          ...resolveLoadedItem(uuid, taskId),
+          loadState: "ready" as const,
+        }
+      : { ...current, loadState: displayState };
+    if (equalPingLine(current, next)) return;
+    const nextLines = [...lines];
+    nextLines[index] = next;
+    multiLines.set(uuid, nextLines);
+    changedUuids.add(uuid);
+  };
+
+  const updateTaskOutputs = (taskId: number) => {
+    for (const uuid of singleUuidsByTask.get(taskId) ?? []) updateSingleItem(uuid, taskId);
+    for (const uuid of multiUuidsByTask.get(taskId) ?? []) updateMultiLine(uuid, taskId);
+  };
+
+  const buildResult = (changed?: readonly string[]): PingOverviewMapResult => ({
     assignmentKey,
     intervalMs:
-      refreshIntervals.length > 0
-        ? Math.min(...refreshIntervals)
+      refreshIntervals.size > 0
+        ? Math.min(...refreshIntervals.values())
         : DEFAULT_PING_REFRESH_INTERVAL,
     singleItems,
     multiLines,
+    successfulTaskIds: [...successfulTaskIds].sort((left, right) => left - right),
+    failedTaskIds: [...failedTaskIds].sort((left, right) => left - right),
+    pendingTaskIds: selectedTaskIds.filter((taskId) => taskStates.get(taskId) === "pending"),
+    changedUuids: changed ? [...changed] : undefined,
+  });
+
+  const emitProgress = () => {
+    if (!onProgress) return;
+    const touched = [...changedUuids];
+    changedUuids.clear();
+    try {
+      onProgress(buildResult(touched));
+    } catch {
+      // 进度订阅者不应改变 overview 请求的最终结果。
+    }
   };
+
+  const applyOverview = (loaded: LoadedPingOverviewTask) => {
+    loadedByTask.set(loaded.taskId, loaded);
+    successfulTaskIds.add(loaded.taskId);
+    failedTaskIds.delete(loaded.taskId);
+    taskStates.set(loaded.taskId, "ready");
+    const {
+      taskId,
+      entityIds,
+      overview: {
+        records,
+        tasks,
+        stats,
+        intervalSeconds,
+        taskAssignmentsKnown,
+      },
+    } = loaded;
+    const effectiveStats = mergePingOverviewStats(
+      taskId,
+      entityIds,
+      stats,
+      batchedStats,
+    );
+    const task = tasks.find((item) => item.id === taskId);
+    const taskName =
+      task?.name ||
+      effectiveStats.find((stat) => stat.taskId === taskId)?.name;
+    if (taskName) taskNames.set(taskId, taskName);
+    if (taskAssignmentsKnown || task?.clients.length) {
+      assignedClientsByTask.set(taskId, new Set(task?.clients ?? []));
+    }
+    itemsByTask.set(
+      taskId,
+      buildPingOverviewItems(taskId, records, effectiveStats, intervalSeconds),
+    );
+
+    const taskInterval =
+      task?.interval ??
+      effectiveStats.find((stat) => stat.taskId === taskId)?.interval;
+    refreshIntervals.set(taskId, normalizeRefreshInterval(taskInterval));
+    updateTaskOutputs(taskId);
+  };
+
+  const rebuildLoadedItems = () => {
+    for (const loaded of loadedByTask.values()) applyOverview(loaded);
+  };
+
+  const batchStatsLoader =
+    loadStats ?? (loadOverview === getPingOverview ? getPingOverviewStats : null);
+  const batchStatsRequest = batchStatsLoader
+    ? withTimeoutSignal(
+        (requestSignal) =>
+          batchStatsLoader(hours, selectedTaskIds, {
+            signal: requestSignal,
+            entityIds: normalizedUuids,
+          }),
+        PING_REQUEST_TIMEOUT_MS,
+        signal,
+      )
+        .then((stats) => {
+          batchedStats = stats;
+          rebuildLoadedItems();
+          emitProgress();
+          return stats;
+        })
+        .catch(() => [] as PingTaskStats[])
+    : Promise.resolve([] as PingTaskStats[]);
+
+  // 先提交每个任务的 pending 状态，让首帧和后续轮询都能保留固定的柱状区域；
+  // 之后每个任务完成或失败时再按任务更新状态。
+  emitProgress();
+
+  const overviewRequest = Promise.all(
+    selectedTaskIds.map(async (taskId) => {
+      try {
+        const loaded = await withTimeoutSignal(
+          async (requestSignal) => {
+            const entityIds = normalizedUuids.filter(
+              (uuid) => requestedTaskIdsByClient.get(uuid)?.includes(taskId),
+            );
+            return {
+              taskId,
+              entityIds,
+              overview: await loadOverview(hours, taskId, {
+                signal: requestSignal,
+                entityIds,
+                includeStats: batchStatsLoader == null,
+              }),
+            };
+          },
+          PING_REQUEST_TIMEOUT_MS,
+          signal,
+        );
+        applyOverview(loaded);
+        emitProgress();
+        return { status: "fulfilled" as const, value: loaded };
+      } catch (reason) {
+        failedTaskIds.add(taskId);
+        successfulTaskIds.delete(taskId);
+        taskStates.set(taskId, "error");
+        updateTaskOutputs(taskId);
+        emitProgress();
+        return { status: "rejected" as const, reason };
+      }
+    }),
+  );
+
+  await Promise.all([batchStatsRequest, overviewRequest]);
+  return buildResult();
 }
 
 interface PingOverviewStoreState {
@@ -410,12 +661,191 @@ let scheduledVisibleUuids: string[] = [];
 let scheduledVisibleKey = "";
 let scheduledBindings: HomepagePingTaskBindings = {};
 let scheduledMultiTaskIds: number[] = [];
-let scheduledSelectionKey = `${stringifyBindings({})}|multi:`;
+let scheduledNodeMultiTaskIds: HomepageMultiPingNodeTaskIds = {};
+let scheduledSelectionKey = "";
 let pingRefreshInFlight = false;
 let pingRefreshTimer: number | null = null;
 let pingAbortController: AbortController | null = null;
 let activeConsumers = 0;
+// HMR dispose 后置真:阻止 in-flight 请求的 finally 恢复逻辑在旧模块实例上复活轮询。
+let pingPollingDisposed = false;
 const pingListeners = new Map<string, Set<Listener>>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseCachedPingItem(value: unknown): PingOverviewItem | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.client !== "string" || value.client.length === 0) return null;
+  if (typeof value.isAssigned !== "boolean") return null;
+  if (!Array.isArray(value.samples)) return null;
+  const samples = value.samples.map((sample) => {
+    if (!isRecord(sample)) return null;
+    if (
+      typeof sample.time !== "number" ||
+      !Number.isFinite(sample.time) ||
+      typeof sample.value !== "number" ||
+      !Number.isFinite(sample.value)
+    ) {
+      return null;
+    }
+    return {
+      time: sample.time,
+      value: sample.value,
+      ...(typeof sample.count === "number" && Number.isFinite(sample.count)
+        ? { count: sample.count }
+        : {}),
+      ...(typeof sample.loss === "number" && Number.isFinite(sample.loss)
+        ? { loss: sample.loss }
+        : {}),
+    };
+  });
+  if (samples.some((sample) => sample == null)) return null;
+
+  const lastValue =
+    value.lastValue == null
+      ? null
+      : typeof value.lastValue === "number" && Number.isFinite(value.lastValue)
+        ? value.lastValue
+        : undefined;
+  const loss =
+    value.loss == null
+      ? null
+      : typeof value.loss === "number" && Number.isFinite(value.loss)
+        ? value.loss
+        : undefined;
+  if (lastValue === undefined || loss === undefined) return null;
+
+  return {
+    client: value.client,
+    isAssigned: value.isAssigned,
+    loadState: "ready",
+    lastValue,
+    ...(typeof value.metricIntervalMs === "number" &&
+    Number.isFinite(value.metricIntervalMs) &&
+    value.metricIntervalMs > 0
+      ? { metricIntervalMs: value.metricIntervalMs }
+      : {}),
+    samples: samples as PingOverviewItem["samples"],
+    max:
+      typeof value.max === "number" && Number.isFinite(value.max) && value.max > 0
+        ? value.max
+        : 1,
+    loss,
+  };
+}
+
+function readPingOverviewCache(
+  assignmentKey: string,
+): Omit<PingOverviewCachePayload, "version" | "savedAt" | "assignmentKey"> | null {
+  if (!assignmentKey || typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(PING_CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return null;
+    if (
+      parsed.version !== 1 ||
+      parsed.assignmentKey !== assignmentKey ||
+      typeof parsed.savedAt !== "number" ||
+      !Number.isFinite(parsed.savedAt) ||
+      Date.now() - parsed.savedAt > PING_CACHE_TTL_MS ||
+      !Array.isArray(parsed.singleItems) ||
+      !Array.isArray(parsed.multiLines)
+    ) {
+      return null;
+    }
+
+    const singleItems: Array<[string, PingOverviewItem]> = [];
+    for (const entry of parsed.singleItems) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") {
+        return null;
+      }
+      const item = parseCachedPingItem(entry[1]);
+      if (!item || item.client !== entry[0]) return null;
+      singleItems.push([entry[0], item]);
+    }
+
+    const multiLines: Array<[string, HomepagePingLine[]]> = [];
+    for (const entry of parsed.multiLines) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") {
+        return null;
+      }
+      if (!Array.isArray(entry[1])) return null;
+      const lines: HomepagePingLine[] = [];
+      for (const line of entry[1]) {
+        if (
+          !isRecord(line) ||
+          typeof line.taskId !== "number" ||
+          !Number.isSafeInteger(line.taskId) ||
+          line.taskId <= 0
+        ) {
+          return null;
+        }
+        if (typeof line.taskName !== "string") return null;
+        const item = parseCachedPingItem(line);
+        if (!item || item.client !== entry[0]) return null;
+        lines.push({ taskId: line.taskId, taskName: line.taskName, ...item });
+      }
+      multiLines.push([entry[0], lines]);
+    }
+
+    return {
+      intervalMs:
+        typeof parsed.intervalMs === "number" &&
+        Number.isFinite(parsed.intervalMs) &&
+        parsed.intervalMs > 0
+          ? parsed.intervalMs
+          : DEFAULT_PING_REFRESH_INTERVAL,
+      singleItems,
+      multiLines,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function selectPersistablePingOverview(
+  result: PingOverviewMapResult,
+): PersistablePingOverviewData | null {
+  // 全部失败时保留旧缓存，避免把空占位写成“成功”并刷新旧数据的寿命。
+  if (!result.assignmentKey || result.successfulTaskIds.length === 0) {
+    return null;
+  }
+
+  // 失败任务可能仍在内存里显示上一轮数据，但不能把它们带回缓存；否则下一次刷新
+  // 会把失败的旧值当成新鲜数据。每个成功任务的数据独立写入同一个 assignment 缓存。
+  const singleItems = Array.from(result.singleItems.entries()).filter(
+    ([, item]) => item.loadState === "ready",
+  );
+  const multiLines = Array.from(result.multiLines.entries())
+    .map(([uuid, lines]) => [
+      uuid,
+      lines.filter((line) => line.loadState === "ready"),
+    ] as [string, HomepagePingLine[]])
+    .filter(([, lines]) => lines.length > 0);
+
+  return { singleItems, multiLines };
+}
+
+function persistPingOverviewCache(result: PingOverviewMapResult) {
+  if (!result.assignmentKey || typeof window === "undefined") return;
+  try {
+    const persistable = selectPersistablePingOverview(result);
+    if (!persistable) return;
+    const payload: PingOverviewCachePayload = {
+      version: 1,
+      savedAt: Date.now(),
+      assignmentKey: result.assignmentKey,
+      intervalMs: result.intervalMs,
+      ...persistable,
+    };
+    window.sessionStorage.setItem(PING_CACHE_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // 隐私模式或存储配额不足时继续使用内存数据。
+  }
+}
 
 function schedulePingRefresh(intervalMs: number) {
   if (pingRefreshTimer != null) {
@@ -424,7 +854,7 @@ function schedulePingRefresh(intervalMs: number) {
   }
   // 没有组件消费 overview 时就停止轮询。等有消费者再次挂载时，
   // 由 ensurePingOverviewStarted 重新启动整条链路。
-  if (activeConsumers <= 0) return;
+  if (pingPollingDisposed || activeConsumers <= 0) return;
   pingRefreshTimer = window.setTimeout(() => {
     pingRefreshTimer = null;
     void refreshPingOverview();
@@ -449,70 +879,94 @@ function commitPingOverview(
   intervalMs: number,
   singleItems: Map<string, PingOverviewItem>,
   multiLines: Map<string, HomepagePingLine[]>,
+  options: {
+    changedUuids?: readonly string[];
+  } = {},
 ) {
   const touched = new Set<string>();
   const prevSingleItems = pingOverviewState.singleItems;
-  const nextSingleItems = new Map<string, PingOverviewItem>();
-  const singleKeys = new Set<string>([
-    ...prevSingleItems.keys(),
-    ...singleItems.keys(),
-  ]);
+  const prevMultiLines = pingOverviewState.multiLines;
+  const assignmentChanged = pingOverviewState.assignmentKey !== assignmentKey;
+  const keys = options.changedUuids
+    ? new Set(options.changedUuids)
+    : new Set<string>([
+        ...prevSingleItems.keys(),
+        ...singleItems.keys(),
+        ...prevMultiLines.keys(),
+        ...multiLines.keys(),
+      ]);
+  const keysToCompare = assignmentChanged
+    ? new Set<string>([
+        ...keys,
+        ...prevSingleItems.keys(),
+        ...singleItems.keys(),
+        ...prevMultiLines.keys(),
+        ...multiLines.keys(),
+      ])
+    : keys;
+  let nextSingleItems = prevSingleItems;
+  let nextMultiLines = prevMultiLines;
+  let singleCloned = false;
+  let multiCloned = false;
 
-  for (const key of singleKeys) {
+  for (const key of keysToCompare) {
     const prev = prevSingleItems.get(key);
     const next = singleItems.get(key);
     if (!next) {
-      if (prev) touched.add(key);
-      continue;
-    }
-    if (equalPingItem(prev, next)) {
-      nextSingleItems.set(key, prev ?? next);
-      continue;
-    }
-    nextSingleItems.set(key, next);
-    touched.add(key);
-  }
-
-  const prevMultiLines = pingOverviewState.multiLines;
-  const nextMultiLines = new Map<string, HomepagePingLine[]>();
-  const multiKeys = new Set<string>([
-    ...prevMultiLines.keys(),
-    ...multiLines.keys(),
-  ]);
-
-  for (const key of multiKeys) {
-    const prev = prevMultiLines.get(key);
-    const next = multiLines.get(key);
-
-    if (!next) {
-      // buildPingOverviewMap 对每个被选中的 client 都会产出占位项，所以一个 key 缺失只可能是该
-      // client 离开了选择集（assignmentKey 必然随之改变）。直接丢弃旧条目并通知订阅者。
-      if (prev) touched.add(key);
-      continue;
+      if (prev) {
+        if (!singleCloned) {
+          nextSingleItems = new Map(prevSingleItems);
+          singleCloned = true;
+        }
+        nextSingleItems.delete(key);
+        touched.add(key);
+      }
+    } else if (!equalPingItem(prev, next)) {
+      if (!singleCloned) {
+        nextSingleItems = new Map(prevSingleItems);
+        singleCloned = true;
+      }
+      nextSingleItems.set(key, next);
+      touched.add(key);
     }
 
-    const stable = next.map((line, index) =>
-      equalPingLine(prev?.[index], line) ? (prev?.[index] ?? line) : line,
+    const prevLines = prevMultiLines.get(key);
+    const nextLines = multiLines.get(key);
+    if (!nextLines) {
+      if (prevLines) {
+        if (!multiCloned) {
+          nextMultiLines = new Map(prevMultiLines);
+          multiCloned = true;
+        }
+        nextMultiLines.delete(key);
+        touched.add(key);
+      }
+      continue;
+    }
+    const stable = nextLines.map((line, index) =>
+      equalPingLine(prevLines?.[index], line) ? (prevLines?.[index] ?? line) : line,
     );
     const unchanged =
-      prev?.length === stable.length &&
-      stable.every((line, index) => line === prev[index]);
-    if (unchanged && prev) {
-      nextMultiLines.set(key, prev);
-      continue;
+      prevLines?.length === stable.length &&
+      stable.every((line, index) => line === prevLines[index]);
+    if (!unchanged || !prevLines) {
+      if (!multiCloned) {
+        nextMultiLines = new Map(prevMultiLines);
+        multiCloned = true;
+      }
+      nextMultiLines.set(key, stable);
+      touched.add(key);
     }
-
-    nextMultiLines.set(key, stable);
-    touched.add(key);
   }
 
-  if (
+  const dataUnchanged =
     pingOverviewState.assignmentKey === assignmentKey &&
     pingOverviewState.intervalMs === intervalMs &&
     touched.size === 0 &&
     nextSingleItems.size === prevSingleItems.size &&
-    nextMultiLines.size === prevMultiLines.size
-  ) {
+    nextMultiLines.size === prevMultiLines.size;
+
+  if (dataUnchanged) {
     return;
   }
 
@@ -531,7 +985,7 @@ function commitPingOverview(
 }
 
 async function refreshPingOverview() {
-  if (pingRefreshInFlight) return;
+  if (pingPollingDisposed || pingRefreshInFlight) return;
 
   pingRefreshInFlight = true;
   const visibleKey = scheduledVisibleKey;
@@ -547,7 +1001,7 @@ async function refreshPingOverview() {
     selectionKey === scheduledSelectionKey;
 
   try {
-    if (scheduledVisibleUuids.length === 0) {
+    if (scheduledVisibleUuids.length === 0 || selectionKey.length === 0) {
       commitPingOverview(
         "",
         DEFAULT_PING_REFRESH_INTERVAL,
@@ -564,6 +1018,19 @@ async function refreshPingOverview() {
       scheduledMultiTaskIds,
       signal,
       pingOverviewState,
+      getPingOverview,
+      undefined,
+      (progress) => {
+        if (!isCurrent()) return;
+        commitPingOverview(
+          progress.assignmentKey,
+          progress.intervalMs,
+          progress.singleItems,
+          progress.multiLines,
+          { changedUuids: progress.changedUuids },
+        );
+      },
+      scheduledNodeMultiTaskIds,
     );
     if (isCurrent()) {
       commitPingOverview(
@@ -572,22 +1039,27 @@ async function refreshPingOverview() {
         next.singleItems,
         next.multiLines,
       );
-      schedulePingRefresh(next.intervalMs);
+      persistPingOverviewCache(next);
+      if (next.assignmentKey.length > 0) {
+        schedulePingRefresh(
+          next.successfulTaskIds.length > 0
+            ? next.intervalMs
+            : DEFAULT_PING_REFRESH_INTERVAL,
+        );
+      }
     }
   } catch {
-    if (isCurrent()) {
+    if (isCurrent() && selectionKey.length > 0) {
       schedulePingRefresh(DEFAULT_PING_REFRESH_INTERVAL);
     }
   } finally {
     pingRefreshInFlight = false;
     if (pingAbortController === controller) pingAbortController = null;
-    // 只要消费者还想轮询但队列里没有任务，就恢复轮询。这覆盖了执行中途 assignment
-    // 变化（上面那次跑会跳过 commit）以及 abort/重新挂载竞态（如 StrictMode:
-    // mount→stop(abort)→mount），后者里被 abort 的那次不能负责重新调度。成功或失败
-    // 的一次已经设过 timer，所以稳态下这里是 no-op。
+    // 只要消费者还想轮询、存在有效分配任务且队列里没有定时器，就恢复轮询。
     if (
       activeConsumers > 0 &&
       scheduledVisibleUuids.length > 0 &&
+      scheduledSelectionKey.length > 0 &&
       pingRefreshTimer == null
     ) {
       void refreshPingOverview();
@@ -599,10 +1071,11 @@ function ensurePingOverviewStarted(
   visibleUuids: string[],
   bindings: HomepagePingTaskBindings,
   multiTaskIds: number[],
+  nodeMultiTaskIds: HomepageMultiPingNodeTaskIds,
+  selectionKey: string,
 ) {
   const normalizedVisibleUuids = normalizeVisibleUuids(visibleUuids);
   const visibleKey = normalizedVisibleUuids.join("|");
-  const selectionKey = `${stringifyBindings(bindings)}|multi:${multiTaskIds.join(",")}`;
 
   if (
     scheduledVisibleKey !== visibleKey ||
@@ -612,6 +1085,7 @@ function ensurePingOverviewStarted(
     scheduledVisibleKey = visibleKey;
     scheduledBindings = bindings;
     scheduledMultiTaskIds = multiTaskIds;
+    scheduledNodeMultiTaskIds = nodeMultiTaskIds;
     scheduledSelectionKey = selectionKey;
 
     pingAbortController?.abort();
@@ -620,14 +1094,30 @@ function ensurePingOverviewStarted(
       window.clearTimeout(pingRefreshTimer);
       pingRefreshTimer = null;
     }
+    if (selectionKey.length === 0) {
+      commitPingOverview(
+        "",
+        DEFAULT_PING_REFRESH_INTERVAL,
+        new Map(),
+        new Map(),
+      );
+      return;
+    }
+    const cached = readPingOverviewCache(selectionKey);
+    commitPingOverview(
+      selectionKey,
+      cached?.intervalMs ?? DEFAULT_PING_REFRESH_INTERVAL,
+      cached ? new Map(cached.singleItems) : new Map(),
+      cached ? new Map(cached.multiLines) : new Map(),
+    );
     void refreshPingOverview();
     return;
   }
 
-  // 只要没有待处理请求、也没有已调度的 tick 就重启——这同时覆盖首次挂载
-  // 和轮询被停止后的恢复。
+  // 只要存在分配任务且没有待处理请求或已调度 tick 就重启。
   if (
     normalizedVisibleUuids.length > 0 &&
+    selectionKey.length > 0 &&
     !pingRefreshInFlight &&
     pingRefreshTimer == null
   ) {
@@ -662,15 +1152,11 @@ function getPingLinesSnapshot(uuid: string) {
 export function useHomepagePingOverview(viewMode: NodeViewMode) {
   const { data: me } = useAuth();
   const visibleUuids = useVisibleNodeUuids(me?.logged_in === true);
-  const allMeta = useAllNodeMeta();
   const themeSettings = useThemeSettings();
 
   // 主题级隐藏节点首页已不渲染,这里也从 overview 拉取里剔除——否则仍会为其绑定的
-  // ping 任务发请求、做聚合,纯属无效网络/计算开销。名称匹配需要完整 meta。
-  const hiddenUuids = useMemo(
-    () => collectMatchingNodeUuids(allMeta, themeSettings.hiddenNodes),
-    [allMeta, themeSettings.hiddenNodes],
-  );
+  // ping 任务发请求、做聚合,纯属无效网络/计算开销。
+  const hiddenUuids = useHiddenNodeUuids();
   const effectiveUuids = useMemo(
     () =>
       hiddenUuids.size > 0
@@ -682,23 +1168,47 @@ export function useHomepagePingOverview(viewMode: NodeViewMode) {
     viewMode,
     themeSettings.enableHomepageMultiPing,
     themeSettings.homepageMultiPingTaskIds,
+    themeSettings.homepageMultiPingNodeTaskIds,
   );
-  const requestedBindings =
-    requestMode === "single"
-      ? themeSettings.homepagePingBindings
-      : EMPTY_BINDINGS;
+  const requestedBindings = themeSettings.homepagePingBindings;
   const requestedMultiTaskIds =
     requestMode === "multi"
       ? themeSettings.homepageMultiPingTaskIds
       : EMPTY_TASK_IDS;
+  const requestedNodeMultiTaskIds =
+    requestMode === "multi"
+      ? themeSettings.homepageMultiPingNodeTaskIds
+      : EMPTY_NODE_MULTI_TASK_IDS;
+  const selectionKey = useMemo(
+    () =>
+      resolvePingAssignmentKey(
+        effectiveUuids,
+        requestedBindings,
+        requestedMultiTaskIds,
+        requestedNodeMultiTaskIds,
+      ),
+    [
+      effectiveUuids,
+      requestedBindings,
+      requestedMultiTaskIds,
+      requestedNodeMultiTaskIds,
+    ],
+  );
+  const hasRequestedVisiblePing = selectionKey.length > 0;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!themeSettings.isReady) return;
+    // 空首页或全部节点被隐藏时不应触发 capability probe / 公开任务列表请求。
+    if (hasRequestedVisiblePing) {
+      prewarmPingOverviewDependencies();
+    }
     activeConsumers += 1;
     ensurePingOverviewStarted(
       effectiveUuids,
       requestedBindings,
       requestedMultiTaskIds,
+      requestedNodeMultiTaskIds,
+      selectionKey,
     );
     return () => {
       activeConsumers -= 1;
@@ -712,6 +1222,9 @@ export function useHomepagePingOverview(viewMode: NodeViewMode) {
     requestMode,
     requestedBindings,
     requestedMultiTaskIds,
+    requestedNodeMultiTaskIds,
+    hasRequestedVisiblePing,
+    selectionKey,
     themeSettings.isReady,
   ]);
 }
@@ -765,13 +1278,12 @@ export function buildPingBuckets(
     ping.metricIntervalMs > 0
       ? ping.metricIntervalMs
       : 0;
-  const resolvedCount = boundedRequestedCount;
-  const bucketMs = totalWindowMs / resolvedCount;
+  const bucketMs = totalWindowMs / boundedRequestedCount;
   const windowStart = now - totalWindowMs;
-  const totals = new Array<number>(resolvedCount).fill(0);
-  const losts = new Array<number>(resolvedCount).fill(0);
-  const positiveSums = new Array<number>(resolvedCount).fill(0);
-  const positiveCounts = new Array<number>(resolvedCount).fill(0);
+  const totals = new Array<number>(boundedRequestedCount).fill(0);
+  const losts = new Array<number>(boundedRequestedCount).fill(0);
+  const positiveSums = new Array<number>(boundedRequestedCount).fill(0);
+  const positiveCounts = new Array<number>(boundedRequestedCount).fill(0);
 
   const addSampleToBucket = (
     bucketIndex: number,
@@ -798,7 +1310,7 @@ export function buildPingBuckets(
       // 后端时间戳是聚合桶起点。以每个可视 bucket 的中点判断它属于哪个
       // 聚合区间，相当于对粗粒度数据做 sample-and-hold：不会制造规律性空洞，
       // 也不会因为减少 DOM 数量而让不同节点的柱宽不一致。
-      for (let index = 0; index < resolvedCount; index += 1) {
+      for (let index = 0; index < boundedRequestedCount; index += 1) {
         const midpoint = windowStart + (index + 0.5) * bucketMs;
         if (midpoint >= sample.time && midpoint < sampleEnd) {
           addSampleToBucket(index, sample);
@@ -821,11 +1333,11 @@ export function buildPingBuckets(
 
     let bucketIndex = Math.floor((sampleTime - windowStart) / bucketMs);
     if (bucketIndex < 0) continue;
-    if (bucketIndex >= resolvedCount) bucketIndex = resolvedCount - 1;
+    if (bucketIndex >= boundedRequestedCount) bucketIndex = boundedRequestedCount - 1;
     addSampleToBucket(bucketIndex, sample);
   }
 
-  return Array.from({ length: resolvedCount }, (_, index) => {
+  return Array.from({ length: boundedRequestedCount }, (_, index) => {
     const startAt = windowStart + index * bucketMs;
     const endAt = startAt + bucketMs;
     const total = totals[index];
@@ -850,11 +1362,24 @@ export function usePingBuckets(
   enabled = true,
 ): PingOverviewBucket[] {
   const { samples, metricIntervalMs } = ping;
+  // 轮询返回同引用数据时窗口也要随时间前移,否则时间轴最多滞后约 2 个桶;分钟粒度足够
+  // (桶宽 ≥150s),也避免每个 ws tick 都重算。
+  const now = useMinuteClock(enabled);
   return useMemo(
     () =>
       enabled
-        ? buildPingBuckets({ samples, metricIntervalMs }, count)
+        ? buildPingBuckets({ samples, metricIntervalMs }, count, now)
         : EMPTY_PING_BUCKETS,
-    [count, enabled, metricIntervalMs, samples],
+    [count, enabled, metricIntervalMs, now, samples],
   );
+}
+
+// 模块级定时器/请求在热更新时必须停掉,否则新旧两个模块实例会并行轮询。
+// disposed 标志 + 清零消费者计数:in-flight 请求的 finally 恢复逻辑不会再重启旧模块的轮询。
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    pingPollingDisposed = true;
+    activeConsumers = 0;
+    stopPingPolling();
+  });
 }

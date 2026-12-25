@@ -210,9 +210,35 @@ function latestStatus() {
   const now = Date.now();
   return Object.fromEntries(
     nodes.map((node, index) => {
-      const [cpu, load, swapPct, diskPct, ping, up, down, totalUp, totalDown, online] =
+      const [cpu, load, swapPct, diskPct, , up, down, totalUp, totalDown, online] =
         statusProfiles[index];
-      if (!online) return [node.uuid, { online: false }];
+      if (!online) {
+        return [
+          node.uuid,
+          {
+            online: false,
+            cpu: 14,
+            ram: (node.mem_total * 28) / 100,
+            ram_total: node.mem_total,
+            swap: (node.swap_total * 4) / 100,
+            swap_total: node.swap_total,
+            load: 0.42,
+            load5: 0.36,
+            load15: 0.28,
+            disk: (node.disk_total * diskPct) / 100,
+            disk_total: node.disk_total,
+            net_out: 6_400_000,
+            net_in: 19_200_000,
+            net_total_up: totalUp,
+            net_total_down: totalDown,
+            uptime: (index + 3) * 864_000,
+            process: 112,
+            connections: 94,
+            connections_udp: 8,
+            updated_at: now - 15 * 60_000,
+          },
+        ];
+      }
       const memoryPct = index === 2 ? 88 : 36 + index * 7;
       return [
         node.uuid,
@@ -237,7 +263,6 @@ function latestStatus() {
           connections: 180 + index * 44,
           connections_udp: 12 + index * 3,
           updated_at: now,
-          mock_ping: ping,
         },
       ];
     }),
@@ -323,8 +348,107 @@ function trafficMetricPayload(params: {
   };
 }
 
+// queryMetrics 的 ping 路径:latency/loss 双序列,tags 携带 task_id;丢包桶 latency 为
+// null、loss 为 1,与真实后端聚合语义一致(mergePingMetricSeries 会还原成 -1 记录)。
+function pingMetricPayload(params: {
+  metric_keys?: string[];
+  entity_ids?: string[];
+  hours?: number;
+  tags?: { task_id?: string };
+}) {
+  const end = Date.now();
+  const hours = typeof params.hours === "number" && params.hours > 0 ? params.hours : 6;
+  const intervalMs = 60_000;
+  const pointCount = Math.min(360, Math.max(12, Math.round((hours * 3_600_000) / intervalMs)));
+  const start = end - pointCount * intervalMs;
+  const entityIds = params.entity_ids?.length ? params.entity_ids : nodes.map((node) => node.uuid);
+  const requestedTask = Number(params.tags?.task_id);
+  const tasks =
+    Number.isFinite(requestedTask) && requestedTask > 0
+      ? pingTasks.filter((task) => task.id === requestedTask)
+      : pingTasks;
+  const metricKeys = (params.metric_keys ?? []).filter((key) => key.startsWith("ping."));
+  const series = entityIds.flatMap((uuid) => {
+    const index = nodes.findIndex((node) => node.uuid === uuid);
+    if (index < 0) return [];
+    return tasks.filter((task) => task.clients.includes(uuid)).flatMap((task) =>
+      metricKeys.map((metricKey) => ({
+        metric_key: metricKey,
+        entity_id: uuid,
+        tags: { task_id: String(task.id) },
+        interval_seconds: intervalMs / 1000,
+        points: Array.from({ length: pointCount }, (_, pointIndex) => {
+          const time = new Date(start + (pointIndex + 1) * intervalMs).toISOString();
+          const lost = index === 2 && pointIndex % 17 === 0;
+          if (metricKey === "ping.loss") {
+            return { time, value: lost ? 1 : 0, count: 1 };
+          }
+          const baseline = statusProfiles[index][4] + (task.id - 1) * 18;
+          return {
+            time,
+            value: lost
+              ? null
+              : Math.max(1, baseline + Math.round(Math.sin(pointIndex / 5 + index) * 9)),
+            count: 1,
+          };
+        }),
+      })),
+    );
+  });
+  return {
+    start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(),
+    series,
+    count: series.length,
+  };
+}
+
+// queryMetrics 的负载路径:直接把 loadRecords 的字段转成对应 metric 序列。
+const LOAD_METRIC_RECORD_FIELD = {
+  "cpu.usage": "cpu",
+  "memory.used": "ram",
+  "swap.used": "swap",
+  "load.average": "load",
+  "disk.used": "disk",
+  "net.in.rate": "net_in",
+  "net.out.rate": "net_out",
+  "net.total.up": "net_total_up",
+  "net.total.down": "net_total_down",
+  "process.count": "process",
+  "connections.tcp": "connections",
+  "connections.udp": "connections_udp",
+} as const;
+
+function loadMetricPayload(params: { metric_keys?: string[]; entity_ids?: string[] }) {
+  const entityIds = params.entity_ids?.length ? params.entity_ids : [nodes[0].uuid];
+  const metricKeys = (params.metric_keys ?? []).filter(
+    (key): key is keyof typeof LOAD_METRIC_RECORD_FIELD => key in LOAD_METRIC_RECORD_FIELD,
+  );
+  const series = entityIds.flatMap((uuid) => {
+    const records = loadRecords(uuid);
+    return metricKeys.map((metricKey) => ({
+      metric_key: metricKey,
+      entity_id: uuid,
+      interval_seconds: 300,
+      points: records.map((record) => ({
+        time: new Date(record.time).toISOString(),
+        value: record[LOAD_METRIC_RECORD_FIELD[metricKey]],
+        count: 1,
+      })),
+    }));
+  });
+  const now = Date.now();
+  return {
+    start: new Date(now - 72 * 300_000).toISOString(),
+    end: new Date(now).toISOString(),
+    series,
+    count: series.length,
+  };
+}
+
 function pingRecords(uuid?: string, taskId = 1) {
-  const clients = uuid ? [uuid] : nodes.map((node) => node.uuid);
+  const taskClients = pingTasks.find((task) => task.id === taskId)?.clients ?? [];
+  const clients = uuid ? (taskClients.includes(uuid) ? [uuid] : []) : taskClients;
   const now = Date.now();
   return clients.flatMap((client) => {
     const index = nodes.findIndex((node) => node.uuid === client);
@@ -348,11 +472,17 @@ const pingTasks = [
   { id: 4, name: "Cloudflare", target: "1.1.1.1" },
   { id: 5, name: "Google DNS", target: "8.8.8.8" },
   { id: 6, name: "阿里 DNS", target: "223.5.5.5" },
+  {
+    id: 7,
+    name: "KFC-JP",
+    target: "日本探针",
+    clients: nodes[0] ? [nodes[0].uuid] : [],
+  },
 ].map((task, index) => ({
   ...task,
   interval: 60,
   loss: 0,
-  clients: nodes.map((node) => node.uuid),
+  clients: task.clients ?? nodes.map((node) => node.uuid),
   type: "icmp",
   weight: index + 1,
 }));
@@ -367,6 +497,11 @@ function json(data: unknown, init?: ResponseInit) {
 
 export function installDevMockApi() {
   const nativeFetch = window.fetch.bind(window);
+  // ?mock=1&admin=1 模拟已登录管理员,连带放开 /api/admin/*,ThemeManage 才可在 dev 调试。
+  const adminMode = new URLSearchParams(window.location.search).get("admin") === "1";
+  // 保存后的主题设置驻留内存,让「保存 → /api/public refetch」链路在 dev 里闭环。
+  const defaultTheme = "komari-theme-luminacustom";
+  const savedThemeSettings: Record<string, Record<string, unknown>> = {};
 
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
@@ -385,10 +520,41 @@ export function installDevMockApi() {
     }
 
     if (url.pathname === "/api/me") {
-      return json({ logged_in: false, username: "", uuid: "" });
+      return json(
+        adminMode
+          ? { logged_in: true, username: "mock-admin", uuid: "mock-admin-uuid" }
+          : { logged_in: false, username: "", uuid: "" },
+      );
+    }
+
+    if (url.pathname === "/api/admin/client/list") {
+      if (!adminMode) return json({ message: "unauthorized" }, { status: 401 });
+      return json(
+        nodes.map(({ uuid, name, group, region, weight, expired_at }) => ({
+          expired_at,
+          uuid,
+          name,
+          group,
+          region,
+          weight,
+        })),
+      );
+    }
+
+    if (url.pathname === "/api/admin/ping") {
+      if (!adminMode) return json({ message: "unauthorized" }, { status: 401 });
+      return json(pingTasks);
+    }
+
+    if (url.pathname === "/api/admin/theme/settings") {
+      if (!adminMode) return json({ message: "unauthorized" }, { status: 401 });
+      const theme = url.searchParams.get("theme") ?? defaultTheme;
+      savedThemeSettings[theme] = (await request.json()) as Record<string, unknown>;
+      return json({ status: "success" });
     }
 
     if (url.pathname === "/api/public") {
+      const theme = url.searchParams.get("theme") ?? defaultTheme;
       return json({
         sitename: "Lumina Ops",
         description: "全球节点运行状态",
@@ -403,7 +569,7 @@ export function installDevMockApi() {
         metric_retention_days: 90,
         custom_head: "",
         custom_body: "",
-        theme_settings: {
+        theme_settings: savedThemeSettings[theme] ?? {
           desktopNodeViewMode: "compact",
           mobileNodeViewMode: "compact",
           showHomeOverview: true,
@@ -413,6 +579,7 @@ export function installDevMockApi() {
           enableHomeSort: true,
           showCostSummary: true,
           showCostSummaryFloatingButton: true,
+          showCostsToGuests: true,
           showOverviewRatings: true,
           showTrafficRating: true,
           showBandwidthRating: true,
@@ -423,12 +590,191 @@ export function installDevMockApi() {
           enableHomepageMultiPing:
             new URLSearchParams(window.location.search).get("multiPing") === "1",
           homepageMultiPingTaskIds: [1, 2, 3, 4, 5, 6],
+          homepageMultiPingNodeTaskIds: {
+            ...(nodes[0] ? { [nodes[0].uuid]: [3, 2, 1] } : {}),
+            ...(nodes[1] ? { [nodes[1].uuid]: [1, 7, 3] } : {}),
+          },
         },
       });
     }
 
     if (url.pathname === "/api/nodes") {
       return json(nodes);
+    }
+
+    if (url.pathname === "/api/admin/ip-info/v1/refresh" && request.method === "POST") {
+      if (!adminMode) return json({ message: "unauthorized" }, { status: 401 });
+      const { uuid, ip } = await request.json() as { uuid: string; ip: string };
+      const query = new URLSearchParams({ uuid, ip });
+      const base = await (await window.fetch(new URL(`/api/public/ip-info/v1/lookup?${query}`, url))).json();
+      const latency = await (await window.fetch(new URL(`/api/public/ip-info/v1/latency?${query}`, url))).json();
+      return json({ ...base, related: { latency } });
+    }
+
+    if (url.pathname === "/api/public/ip-info/v1/status") {
+      return json({
+        ok: true,
+        data: {
+          available: true,
+          version: "0.0.1",
+          schema_version: 5,
+          mainland_china_excluded: true,
+          capabilities: {
+            geo: true,
+            network: true,
+            reputation: false,
+            native_classification: true,
+            global_latency: true,
+            media_unlock: false,
+            ai_unlock: false,
+          },
+        },
+      });
+    }
+
+    if (url.pathname === "/api/public/ip-info/v1/lookup") {
+      const ip = url.searchParams.get("ip") ?? "";
+      const uuid = url.searchParams.get("uuid") ?? "";
+      const family = ip.includes(":") ? 6 : 4;
+      const isTokyo = uuid === "tokyo-edge-01";
+      const updatedAt = new Date(Date.now() - 14 * 60_000).toISOString();
+      return json({
+        ok: true,
+        data: {
+          uuid,
+          schema_version: 5,
+          excluded: false,
+          excluded_reason: null,
+          address: { value: ip, family },
+          location: {
+            continent: "Asia",
+            continent_code: "AS",
+            country: isTokyo ? "Japan" : "Singapore",
+            country_code: isTokyo ? "JP" : "SG",
+            registered_country: isTokyo ? "Japan" : "Singapore",
+            registered_country_code: isTokyo ? "JP" : "SG",
+            region: isTokyo ? "Tokyo" : "Singapore",
+            region_code: null,
+            city: isTokyo ? "Tokyo" : "Singapore",
+            postal_code: null,
+            timezone: isTokyo ? "Asia/Tokyo" : "Asia/Singapore",
+            latitude: isTokyo ? 35.6762 : 1.3521,
+            longitude: isTokyo ? 139.6503 : 103.8198,
+            accuracy_radius: 20,
+          },
+          network: {
+            asn: "AS13335",
+            asn_number: 13335,
+            organization: "Cloudflare, Inc.",
+            operator: "Cloudflare, Inc.",
+            network_type: "hosting",
+            company_type: "hosting",
+            route: family === 6 ? "2001:db8::/32" : "203.0.113.0/24",
+            rir: "APNIC",
+            domain: "cloudflare.com",
+            datacenter: null,
+          },
+          classification: {
+            type: family === 4 ? "broadcast" : "native",
+            label: family === 4 ? "广播 IP (DE)" : "原生 IP",
+            geolocated_country_code: family === 4 ? "SG" : "JP",
+            registered_country_code: family === 4 ? "DE" : "JP",
+            confidence: 96,
+            source: "provider_verdict",
+          },
+          reputation: {
+            available: false,
+            purity_score: null,
+            risk_score: null,
+            pollution_score: null,
+            risk_level: null,
+            pollution_level: null,
+            positive_signal_count: 0,
+            valid_signal_count: 0,
+            signals: {
+              proxy: false,
+              tor: false,
+              vpn: false,
+              datacenter: null,
+              abuser: false,
+              crawler: false,
+            },
+            database_scores: {},
+            database_signals: {},
+            available_sources: [],
+            failed_sources: [],
+            method: { id: "not-exposed", status: "unavailable" },
+          },
+          capabilities: { media_unlock: false, ai_unlock: false },
+          provider: {
+            id: "net-coffee",
+            name: "Net.Coffee",
+            homepage: "https://ip.net.coffee",
+            base_source: "net-coffee",
+            quality_sources: [],
+            security_data_available: false,
+          },
+        },
+        meta: {
+          cache: "hit",
+          stale: false,
+          updated_at: updatedAt,
+          expires_at: new Date(Date.now() + 23 * 60 * 60_000).toISOString(),
+          stale_until: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+          warning: null,
+        },
+      });
+    }
+
+    if (url.pathname === "/api/public/ip-info/v1/latency") {
+      const ip = url.searchParams.get("ip") ?? "";
+      const uuid = url.searchParams.get("uuid") ?? "";
+      const family = ip.includes(":") ? 6 : 4;
+      const updatedAt = new Date(Date.now() - 3 * 60_000).toISOString();
+      return json({
+        ok: true,
+        data: {
+          uuid,
+          schema_version: 5,
+          address: { value: ip, family },
+          classification: {
+            type: family === 4 ? "broadcast" : "native",
+            label: family === 4 ? "广播 IP (DE)" : "原生 IP",
+            geolocated_country_code: family === 4 ? "SG" : "JP",
+            registered_country_code: family === 4 ? "DE" : "JP",
+            confidence: 96,
+            source: "provider_verdict",
+          },
+          latency: {
+            nodes: [
+              { id: "n02", name: "香港", city: "香港", country_code: "HK", latency_ms: 19, status: "ok" },
+              { id: "n03", name: "日本", city: "东京", country_code: "JP", latency_ms: 30, status: "ok" },
+              { id: "n04", name: "新加坡", city: "新加坡", country_code: "SG", latency_ms: 51, status: "ok" },
+              { id: "n09", name: "美西", city: "洛杉矶", country_code: "US", latency_ms: 129, status: "ok" },
+              { id: "n11", name: "加拿大", city: "温哥华", country_code: "CA", latency_ms: 140, status: "ok" },
+              { id: "n13", name: "德国", city: "法兰克福", country_code: "DE", latency_ms: 237, status: "ok" },
+            ],
+            available_count: 6,
+            timeout_count: 0,
+            provider_cached: false,
+          },
+          provider: {
+            id: "net-coffee",
+            name: "Net.Coffee",
+            homepage: "https://ip.net.coffee",
+            classification_available: true,
+            latency_available: true,
+          },
+        },
+        meta: {
+          cache: "hit",
+          stale: false,
+          updated_at: updatedAt,
+          expires_at: new Date(Date.now() + 57 * 60_000).toISOString(),
+          stale_until: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+          warning: null,
+        },
+      });
     }
 
     if (url.pathname === "/api/rpc2") {
@@ -439,47 +785,55 @@ export function installDevMockApi() {
           uuid?: string;
           type?: string;
           task_id?: number;
+          hours?: number;
           metric_keys?: string[];
           entity_ids?: string[];
+          tags?: { task_id?: string };
           start?: string;
           end?: string;
         };
       };
-      let result: unknown = {};
-      if (payload.method === "public:queryMetrics") {
-        const metricKeys = payload.params?.metric_keys ?? [];
-        if (metricKeys.some((key) => key === "traffic.up" || key === "traffic.down")) {
-          result = trafficMetricPayload(payload.params ?? {});
-        } else {
-          return json({
-            jsonrpc: "2.0",
-            id: payload.id,
-            error: { code: -32601, message: `Method not found: ${payload.method}` },
-          });
-        }
-      } else if (payload.method === "public:getPingMetricStats") {
-        // mock 数据仍由兼容 records 接口提供；明确返回 Method not found 才会触发
-        // api.ts 的旧接口回退，不能用空对象伪装成功（那会得到空图表）。
-        return json({
+      const reply = (result: unknown) => json({ jsonrpc: "2.0", id: payload.id, result });
+      const methodNotFound = () =>
+        json({
           jsonrpc: "2.0",
           id: payload.id,
           error: { code: -32601, message: `Method not found: ${payload.method}` },
         });
+
+      switch (payload.method) {
+        case "public:queryMetrics": {
+          // 各类 metric key 都要有响应:任何一类返回 Method not found 都会置位全局
+          // 降级标志,把其余 metrics 路径一并拖下水(dev 与真实后端行为背离)。
+          const metricKeys = payload.params?.metric_keys ?? [];
+          if (metricKeys.some((key) => key.startsWith("ping."))) {
+            return reply(pingMetricPayload(payload.params ?? {}));
+          }
+          if (metricKeys.some((key) => key === "traffic.up" || key === "traffic.down")) {
+            return reply(trafficMetricPayload(payload.params ?? {}));
+          }
+          return reply(loadMetricPayload(payload.params ?? {}));
+        }
+        case "public:getPingMetricStats":
+          // 统计接口不实现:api.ts 对它单独 catch 后会用 records 本地计算,足够 dev 用。
+          return methodNotFound();
+        case "public:getPublicPingTasks":
+          return reply(pingTasks);
+        case "common:getNodes":
+          return reply(Object.fromEntries(nodes.map((node) => [node.uuid, node])));
+        case "common:getNodesLatestStatus":
+          return reply(latestStatus());
+        case "common:getRecords": {
+          const isPing = payload.params?.type === "ping";
+          const records = isPing
+            ? pingRecords(payload.params?.uuid, payload.params?.task_id)
+            : loadRecords(payload.params?.uuid ?? nodes[0].uuid);
+          return reply({ count: records.length, records, tasks: isPing ? pingTasks : [] });
+        }
+        default:
+          // 未实现的方法返回标准错误,与真实后端一致——空对象伪装成功会让 dev 测不出接口缺失。
+          return methodNotFound();
       }
-      if (payload.method === "public:getPublicPingTasks") {
-        result = pingTasks;
-      } else if (payload.method === "common:getNodes") {
-        result = Object.fromEntries(nodes.map((node) => [node.uuid, node]));
-      } else if (payload.method === "common:getNodesLatestStatus") {
-        result = latestStatus();
-      } else if (payload.method === "common:getRecords") {
-        const isPing = payload.params?.type === "ping";
-        const records = isPing
-          ? pingRecords(payload.params?.uuid, payload.params?.task_id)
-          : loadRecords(payload.params?.uuid ?? nodes[0].uuid);
-        result = { count: records.length, records, tasks: isPing ? pingTasks : [] };
-      }
-      return json({ jsonrpc: "2.0", id: payload.id, result });
     }
 
     return json({ message: `No mock for ${url.pathname}` }, { status: 404 });

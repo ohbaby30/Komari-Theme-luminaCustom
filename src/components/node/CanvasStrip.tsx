@@ -1,10 +1,29 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent,
+} from "react";
+import { subscribeMediaQuery, supportsFineHover } from "@/utils/mediaQuery";
+
+export interface CanvasStripInteraction {
+  hoverIndex: number | null;
+  hoverProgress: number;
+}
 
 interface CanvasStripProps {
   className?: string;
   height: number;
   redrawKey?: string | number;
-  draw: (ctx: CanvasRenderingContext2D, width: number, height: number) => void;
+  draw: (
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    interaction: CanvasStripInteraction,
+  ) => void;
   getHoverIndex?: (offsetX: number, width: number) => number | null;
   onHoverIndex?: (index: number | null) => void;
 }
@@ -118,27 +137,29 @@ const CANVAS_COLOR_FALLBACKS = {
     "--status-offline": "#dc2626",
     "--text-tertiary": "#71717a",
   },
+  // 与 tokens.css 深色 token 保持同值(color-mix 变量取 depth=0 的基色),只在首帧/样式
+  // 未就绪时命中,避免回退色与 DOM 侧漂移。
   dark: {
-    "--progress-bg": "#26262a",
-    "--progress-cpu": "#5d88ff",
-    "--progress-memory": "#a35cf5",
-    "--progress-disk": "#f1873d",
-    "--progress-network": "#5bbb8a",
-    "--progress-load": "#f472b6",
+    "--progress-bg": "#343b45",
+    "--progress-cpu": "#539bf5",
+    "--progress-memory": "#b083f0",
+    "--progress-disk": "#e0823d",
+    "--progress-network": "#57ab5a",
+    "--progress-load": "#e275ad",
     "--progress-swap": "#986ee2",
     "--traffic-up": "#539bf5",
     "--traffic-down": "#57ab5a",
-    "--speed-idle": "#61c08f",
-    "--speed-low": "#e0b34f",
-    "--speed-high": "#ef8f55",
-    "--speed-max": "#ec6a5e",
-    "--status-success": "#61c08f",
-    "--status-warning": "#d4a54a",
-    "--status-error": "#d84e45",
-    "--status-info": "#5d88ff",
-    "--status-online": "#61c08f",
-    "--status-offline": "#d84e45",
-    "--text-tertiary": "#76767c",
+    "--speed-idle": "#57ab5a",
+    "--speed-low": "#daaa3f",
+    "--speed-high": "#e0823d",
+    "--speed-max": "#f47067",
+    "--status-success": "#57ab5a",
+    "--status-warning": "#daaa3f",
+    "--status-error": "#f47067",
+    "--status-info": "#539bf5",
+    "--status-online": "#57ab5a",
+    "--status-offline": "#f47067",
+    "--text-tertiary": "#9198a1",
   },
 } as const;
 
@@ -157,6 +178,7 @@ function fallbackCanvasColor(varName: string | null): string {
 // 自定义配色不改变 appearance，需要显式失效。
 export function clearCssColorCache() {
   cssColorCache.clear();
+  cssEngineColorCache.clear();
   cssColorCacheKey = null;
 }
 
@@ -168,6 +190,7 @@ function resolveCssColor(color: string): string {
   if (appearance !== cssColorCacheKey) {
     cssColorCacheKey = appearance;
     cssColorCache.clear();
+    cssEngineColorCache.clear();
   }
 
   const cached = cssColorCache.get(varName);
@@ -177,6 +200,32 @@ function resolveCssColor(color: string): string {
   // 首帧空值不缓存，样式就绪后可重新解析。
   if (resolved) cssColorCache.set(varName, resolved);
   return resolved || color;
+}
+
+// canvas 的颜色解析器不认 color-mix()/calc()(如深色 --progress-bg 随 --dark-depth 混色),
+// 借 DOM 的 color 属性让 CSS 引擎算成 rgb。键含替换后的变量值,深度/配色一变即天然失效。
+let cssEngineProbe: HTMLElement | null = null;
+const cssEngineColorCache = new Map<string, string | null>();
+
+function resolveWithCssEngine(value: string): string | null {
+  if (typeof document === "undefined") return null;
+  const cached = cssEngineColorCache.get(value);
+  if (cached !== undefined) return cached;
+  if (!cssEngineProbe) {
+    cssEngineProbe = document.createElement("span");
+    cssEngineProbe.style.display = "none";
+  }
+  const host = document.body ?? document.documentElement;
+  if (cssEngineProbe.parentNode !== host) {
+    host.appendChild(cssEngineProbe);
+  }
+  cssEngineProbe.style.color = "";
+  cssEngineProbe.style.color = value;
+  const resolved = cssEngineProbe.style.color
+    ? getComputedStyle(cssEngineProbe).color.trim() || null
+    : null;
+  cssEngineColorCache.set(value, resolved);
+  return resolved;
 }
 
 function canUseCanvasColor(color: string): boolean {
@@ -256,20 +305,30 @@ function hslToRgb(h: number, s: number, l: number): { r: number; g: number; b: n
 // 统一解析并校验 Canvas 颜色，不支持时回退到主题色。
 export function safeCanvasColor(color: string): string {
   const varName = extractCssVarName(color);
-  const value = (varName ? resolveCssColor(color) : color).trim();
-  if (!value || /^var\(/i.test(value) || /^color-mix\(/i.test(value)) {
+  let value = (varName ? resolveCssColor(color) : color).trim();
+  if (!value || /^var\(/i.test(value)) {
     return fallbackCanvasColor(varName);
+  }
+  if (/color-mix\(|calc\(/i.test(value)) {
+    const resolved = resolveWithCssEngine(value);
+    if (!resolved) return fallbackCanvasColor(varName);
+    value = resolved;
   }
 
   const hsl = /^hsla?\(([^)]+)\)$/i.exec(value);
   if (hsl) {
-    const parts = hsl[1]
+    const rawParts = hsl[1]
       .replace(/\//g, " ")
       .split(/[\s,]+/)
-      .filter(Boolean)
-      .map((part) => parseFloat(part));
+      .filter(Boolean);
+    const parts = rawParts.map((part) => parseFloat(part));
     if (parts.length >= 3 && parts.slice(0, 3).every((n) => Number.isFinite(n))) {
       const { r, g, b } = hslToRgb(parts[0], parts[1], parts[2]);
+      if (rawParts.length >= 4 && Number.isFinite(parts[3])) {
+        const rawAlpha = rawParts[3].endsWith("%") ? parts[3] / 100 : parts[3];
+        const alpha = Math.max(0, Math.min(1, rawAlpha));
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      }
       return `rgb(${r}, ${g}, ${b})`;
     }
   }
@@ -300,6 +359,43 @@ export function fillRoundedRect(
   ctx.fill();
 }
 
+// 拖到不同缩放比的显示器时 DPR 会在 CSS 宽度不变的情况下变化,位图必须按新 DPR 重建,
+// 否则整条发虚。matchMedia 的 resolution 查询只在离开当前值时触发一次,变化后要重新
+// 绑定新值的查询;所有 CanvasStrip 共享一个监听。
+const dprListeners = new Set<() => void>();
+let dprUnsubscribe: (() => void) | null = null;
+
+function currentDpr() {
+  if (typeof window === "undefined") return 1;
+  const value = window.devicePixelRatio;
+  return Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+function handleDprChange() {
+  dprUnsubscribe?.();
+  dprUnsubscribe = null;
+  bindDprQuery();
+  for (const listener of dprListeners) listener();
+}
+
+function bindDprQuery() {
+  if (typeof window === "undefined" || !window.matchMedia) return;
+  const query = window.matchMedia(`(resolution: ${currentDpr()}dppx)`);
+  dprUnsubscribe = subscribeMediaQuery(query, handleDprChange);
+}
+
+function subscribeToDpr(listener: () => void) {
+  dprListeners.add(listener);
+  if (dprListeners.size === 1) bindDprQuery();
+  return () => {
+    dprListeners.delete(listener);
+    if (dprListeners.size === 0) {
+      dprUnsubscribe?.();
+      dprUnsubscribe = null;
+    }
+  };
+}
+
 export function CanvasStrip({
   className,
   height,
@@ -310,8 +406,81 @@ export function CanvasStrip({
 }: CanvasStripProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastHoverIndexRef = useRef<number | null>(null);
+  const hoverAnimationFrameRef = useRef<number | null>(null);
+  const interactionRef = useRef<CanvasStripInteraction>({ hoverIndex: null, hoverProgress: 0 });
   const [width, setWidth] = useState(0);
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
+  const dpr = useSyncExternalStore(subscribeToDpr, currentDpr, () => 1);
+  const paintStateRef = useRef({ dpr, draw, height, visible, width });
+
+  // 悬停过渡期间直接命令式重绘 canvas，避免每帧 60fps 触发 React 重渲染。
+  const paintCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    const state = paintStateRef.current;
+    if (!canvas || !state.visible || state.width <= 0) return;
+
+    const pixelWidth = Math.max(1, Math.round(state.width * state.dpr));
+    const pixelHeight = Math.max(1, Math.round(state.height * state.dpr));
+
+    // 重设 canvas 尺寸会清空状态并重新分配位图；数据重绘时尺寸通常没有变化。
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, state.width, state.height);
+    state.draw(ctx, state.width, state.height, interactionRef.current);
+  }, []);
+
+  const commitInteraction = (next: CanvasStripInteraction) => {
+    interactionRef.current = next;
+    paintCanvas();
+  };
+
+  const animateHover = (hoverIndex: number | null, target: 0 | 1) => {
+    if (hoverAnimationFrameRef.current != null) {
+      cancelAnimationFrame(hoverAnimationFrameRef.current);
+      hoverAnimationFrameRef.current = null;
+    }
+
+    const current = interactionRef.current;
+    // 横向扫过相邻柱时沿用当前强度，避免每跨一格都从 0 开始造成闪烁。
+    const startProgress = current.hoverProgress;
+    const start = performance.now();
+    const duration = 150 * Math.abs(target - startProgress);
+    const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+
+    if (reduceMotion || duration <= 0) {
+      commitInteraction({ hoverIndex: target === 0 ? null : hoverIndex, hoverProgress: target });
+      return;
+    }
+
+    commitInteraction({ hoverIndex, hoverProgress: startProgress });
+    const tick = (now: number) => {
+      const elapsed = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - elapsed, 3);
+      const hoverProgress = startProgress + (target - startProgress) * eased;
+      const done = elapsed >= 1;
+      commitInteraction({
+        hoverIndex: done && target === 0 ? null : hoverIndex,
+        hoverProgress: done ? target : hoverProgress,
+      });
+      hoverAnimationFrameRef.current = done ? null : requestAnimationFrame(tick);
+    };
+    hoverAnimationFrameRef.current = requestAnimationFrame(tick);
+  };
+
+  useEffect(
+    () => () => {
+      if (hoverAnimationFrameRef.current != null) {
+        cancelAnimationFrame(hoverAnimationFrameRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -321,52 +490,42 @@ export function CanvasStrip({
       setWidth((current) => (current === nextWidth ? current : nextWidth));
     };
 
-    updateWidth(normalizeWidth(canvas.getBoundingClientRect().width));
-    return subscribeToWidth(canvas, updateWidth);
+    const unsubscribeWidth = subscribeToWidth(canvas, updateWidth);
+    const unsubscribeVisibility = subscribeToVisibility(canvas, setVisible);
+    // 仅旧浏览器的 observer 回退需要主动测量；现代浏览器的首帧不被同步布局读取阻塞。
+    if (typeof ResizeObserver === "undefined") {
+      updateWidth(normalizeWidth(canvas.getBoundingClientRect().width));
+    }
+    return () => {
+      unsubscribeWidth();
+      unsubscribeVisibility();
+    };
   }, []);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    return subscribeToVisibility(canvas, setVisible);
-  }, []);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !visible || width <= 0) return;
-
-    const devicePixelRatio = window.devicePixelRatio;
-    const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
-      ? devicePixelRatio
-      : 1;
-    const pixelWidth = Math.max(1, Math.round(width * dpr));
-    const pixelHeight = Math.max(1, Math.round(height * dpr));
-
-    // 重设 canvas 尺寸会清空状态并重新分配位图；数据重绘时尺寸通常没有变化。
-    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, width, height);
-    draw(ctx, width, height);
-  }, [draw, height, redrawKey, visible, width]);
-
-  const handlePointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
-    if (!getHoverIndex || !onHoverIndex || width <= 0) return;
-    const next = getHoverIndex(event.nativeEvent.offsetX, width);
-    if (next === lastHoverIndexRef.current) return;
-    lastHoverIndexRef.current = next;
-    onHoverIndex(next);
-  };
+  useLayoutEffect(() => {
+    paintStateRef.current = { dpr, draw, height, visible, width };
+    paintCanvas();
+  }, [dpr, draw, height, paintCanvas, redrawKey, visible, width]);
 
   const handlePointerLeave = () => {
     if (lastHoverIndexRef.current === null) return;
+    const previous = lastHoverIndexRef.current;
     lastHoverIndexRef.current = null;
+    animateHover(previous, 0);
     onHoverIndex?.(null);
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (!supportsFineHover(event.pointerType)) {
+      if (lastHoverIndexRef.current !== null) handlePointerLeave();
+      return;
+    }
+    if (!getHoverIndex || width <= 0) return;
+    const next = getHoverIndex(event.nativeEvent.offsetX, width);
+    if (next === lastHoverIndexRef.current) return;
+    lastHoverIndexRef.current = next;
+    animateHover(next, next == null ? 0 : 1);
+    onHoverIndex?.(next);
   };
 
   return (

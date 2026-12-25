@@ -15,7 +15,9 @@ import { useLoadRecords } from "@/hooks/useRecords";
 import { useNodeMeta, useNodeMetrics } from "@/hooks/useNode";
 import { InstancePanel, InstanceChartLoading } from "./InstancePanel";
 import {
+  buildChartCursor,
   buildChartTooltipHooks,
+  buildChartXScale,
   CHART_PALETTE,
   createTimeAxisFormatter,
   formatChartCoverageTime,
@@ -26,6 +28,7 @@ import {
 } from "./chartShared";
 import { ChartTooltip, SwitchToggle } from "./ChartParts";
 import {
+  downsampleAligned,
   fillMissingMetricPoints,
   interpolateMetricGaps,
 } from "./chartData";
@@ -63,7 +66,7 @@ const SERIES_LABELS: Record<string, string> = {
   udp: "UDP",
   process: "进程",
 };
-const LOAD_INTERPOLATE_KEYS = [
+const LOAD_METRIC_KEYS = [
   "cpu",
   "ram",
   "swap",
@@ -74,6 +77,13 @@ const LOAD_INTERPOLATE_KEYS = [
   "udp",
   "process",
 ];
+
+const CPU_ICON = <Cpu size={13} />;
+const MEMORY_ICON = <MemoryStick size={13} />;
+const DISK_ICON = <HardDrive size={13} />;
+const NETWORK_ICON = <Network size={13} />;
+const CONNECTION_ICON = <Workflow size={13} />;
+const PROCESS_ICON = <Gauge size={13} />;
 
 interface ChartPoint {
   time: number;
@@ -90,22 +100,21 @@ function getHistoryRenderLimit(hours: number) {
   return LOAD_HISTORY_RENDER_LIMIT;
 }
 
+// 走与 Ping 图同一套时间分桶保峰降采样:抽点式降采样会随机丢掉桶内尖峰,
+// 而负载/网速的瞬时突刺正是最需要保留的信息。
 function downsamplePoints(points: ChartPoint[], limit: number) {
   if (points.length <= limit || limit < 2) return points;
 
-  const result: ChartPoint[] = [];
-  const lastIndex = points.length - 1;
-  const step = lastIndex / (limit - 1);
-  let previousIndex = -1;
-
-  for (let index = 0; index < limit; index += 1) {
-    const sourceIndex = Math.min(lastIndex, Math.round(index * step));
-    if (sourceIndex === previousIndex) continue;
-    result.push(points[sourceIndex]);
-    previousIndex = sourceIndex;
-  }
-
-  return result;
+  const times = points.map((point) => point.time);
+  const perKey = LOAD_METRIC_KEYS.map((key) => points.map((point) => point[key]));
+  const reduced = downsampleAligned(times, perKey, limit, true);
+  return reduced.times.map((time, index) => {
+    const point: ChartPoint = { time };
+    LOAD_METRIC_KEYS.forEach((key, keyIndex) => {
+      point[key] = reduced.perTask[keyIndex][index] ?? null;
+    });
+    return point;
+  });
 }
 
 function formatRangeSummary(hours: number) {
@@ -122,9 +131,10 @@ function pointFromNode(node: NodeMetrics): ChartPoint {
   return {
     time: node.updatedAt > 0 ? node.updatedAt / 1000 : Date.now() / 1000,
     cpu: node.cpuPct,
-    ram: node.ramTotal > 0 ? (node.ramUsed / node.ramTotal) * 100 : 0,
-    swap: node.swapTotal > 0 ? (node.swapUsed / node.swapTotal) * 100 : 0,
-    disk: node.diskTotal > 0 ? (node.diskUsed / node.diskTotal) * 100 : 0,
+    // total 为 0 表示该指标不存在(如无 Swap),填 null 让 uPlot 不画线,而不是画一条假的 0%。
+    ram: node.ramTotal > 0 ? (node.ramUsed / node.ramTotal) * 100 : null,
+    swap: node.swapTotal > 0 ? (node.swapUsed / node.swapTotal) * 100 : null,
+    disk: node.diskTotal > 0 ? (node.diskUsed / node.diskTotal) * 100 : null,
     netIn: node.netDown,
     netOut: node.netUp,
     connections: node.connectionsTcp,
@@ -166,22 +176,20 @@ function buildBaseOptions({
   title,
   keys,
   colors,
-  unit,
   resolvedAppearance,
   rangeHours,
   spanGaps,
-  axisKind = "default",
+  axisKind,
   axisSize = 52,
   xRange,
 }: {
   title: string;
   keys: string[];
   colors: string[];
-  unit: string;
   resolvedAppearance: "light" | "dark";
   rangeHours: number;
   spanGaps?: boolean;
-  axisKind?: "default" | "percent" | "network" | "count";
+  axisKind: "percent" | "network" | "count";
   axisSize?: number;
   xRange?: [number, number] | null;
 }): Omit<uPlot.Options, "width" | "height"> {
@@ -193,7 +201,7 @@ function buildBaseOptions({
     cursor: { drag: { x: true, y: false } },
     legend: { show: false },
     scales: {
-      x: xRange ? { time: true, auto: false, range: () => xRange } : { time: true },
+      x: buildChartXScale(xRange),
       y: { auto: true },
     },
     axes: [
@@ -216,8 +224,7 @@ function buildBaseOptions({
             if (value === 0 && axisKind !== "percent") return "";
             if (axisKind === "network") return formatNetworkAxisValue(value);
             if (axisKind === "percent") return formatPercentAxisValue(value, min, max);
-            if (axisKind === "count") return formatCountAxisValue(value, min, max);
-            return value === 0 ? "" : `${Math.round(value)}${unit}`;
+            return formatCountAxisValue(value, min, max);
           });
         },
       },
@@ -273,12 +280,13 @@ const ChartCard = memo(function ChartCard({
   rangeHours: number;
   unit?: string;
   spanGaps?: boolean;
-  axisKind?: "default" | "percent" | "network" | "count";
+  axisKind: "percent" | "network" | "count";
   axisSize?: number;
   xRange?: [number, number] | null;
 }) {
   const { w, h, ref: chartSizeRef } = useResponsiveChartSize("grid");
   const dataRef = useRef<uPlot.AlignedData>([[]]);
+  const xRangeRef = useRef<[number, number] | null | undefined>(xRange);
   const [tooltip, setTooltip] = useState<ChartTooltipState>({
     show: false,
     left: 0,
@@ -290,13 +298,15 @@ const ChartCard = memo(function ChartCard({
   useLayoutEffect(() => {
     dataRef.current = data;
   }, [data]);
+  useLayoutEffect(() => {
+    xRangeRef.current = xRange;
+  }, [xRange]);
   const baseOptions = useMemo(
     () =>
       buildBaseOptions({
         title,
         keys,
         colors,
-        unit,
         resolvedAppearance,
         rangeHours,
         spanGaps,
@@ -304,7 +314,7 @@ const ChartCard = memo(function ChartCard({
         axisSize,
         xRange,
       }),
-    [axisKind, axisSize, colors, keys, rangeHours, resolvedAppearance, spanGaps, title, unit, xRange],
+    [axisKind, axisSize, colors, keys, rangeHours, resolvedAppearance, spanGaps, title, xRange],
   );
 
   const enhancedOptions = useMemo<Omit<uPlot.Options, "width" | "height">>(() => {
@@ -324,8 +334,10 @@ const ChartCard = memo(function ChartCard({
           color: colors[keyIndex] ?? colors[0],
         })),
     });
+    const cursor = buildChartCursor(() => xRangeRef.current);
     return {
       ...baseOptions,
+      cursor,
       hooks: {
         ...baseOptions.hooks,
         init: [...(baseOptions.hooks?.init ?? []), tooltip.onInit],
@@ -368,6 +380,8 @@ const ChartCard = memo(function ChartCard({
   );
 });
 
+const EMPTY_CHART_POINTS: ChartPoint[] = [];
+
 export function LoadChart({
   uuid,
   hours,
@@ -387,7 +401,13 @@ export function LoadChart({
   const node = useNodeMetrics(uuid, isRealtime && active);
   const meta = useNodeMeta(uuid);
   const { resolvedAppearance } = usePreferences();
-  const [realtimePoints, setRealtimePoints] = useState<ChartPoint[]>([]);
+  const realtimeScope = `${uuid}:${hours}`;
+  const [realtimeState, setRealtimeState] = useState<{
+    scope: string;
+    points: ChartPoint[];
+  }>(() => ({ scope: realtimeScope, points: EMPTY_CHART_POINTS }));
+  const realtimePoints =
+    realtimeState.scope === realtimeScope ? realtimeState.points : EMPTY_CHART_POINTS;
   const [connectNulls, setConnectNulls] = useState(false);
   const totalFallbacks = useMemo(
     () => ({
@@ -399,18 +419,27 @@ export function LoadChart({
   );
 
   useEffect(() => {
-    if (!active || !isRealtime || !node) return;
+    if (!active || !isRealtime || !node || node.online !== true) {
+      setRealtimeState((prev) =>
+        prev.scope === realtimeScope
+          ? prev
+          : { scope: realtimeScope, points: EMPTY_CHART_POINTS },
+      );
+      return;
+    }
     const point = pointFromNode(node);
-    setRealtimePoints((prev) => {
-      const last = prev[prev.length - 1];
-      if (last && Math.abs(last.time - point.time) < 1) return prev;
-      return [...prev, point].slice(-REALTIME_SAMPLE_LIMIT);
+    setRealtimeState((prev) => {
+      const base = prev.scope === realtimeScope ? prev.points : EMPTY_CHART_POINTS;
+      const last = base[base.length - 1];
+      if (last && Math.abs(last.time - point.time) < 1) {
+        return prev.scope === realtimeScope ? prev : { scope: realtimeScope, points: base };
+      }
+      return {
+        scope: realtimeScope,
+        points: [...base, point].slice(-REALTIME_SAMPLE_LIMIT),
+      };
     });
-  }, [active, isRealtime, node]);
-
-  useEffect(() => {
-    setRealtimePoints([]);
-  }, [hours, uuid]);
+  }, [active, isRealtime, node, realtimeScope]);
 
   const historyRecords = useMemo<Array<{ record: LoadRecord; time: number }>>(
     () =>
@@ -427,9 +456,9 @@ export function LoadChart({
       return {
         time,
         cpu: record.cpu,
-        ram: totals.ramTotal > 0 ? (record.ram / totals.ramTotal) * 100 : 0,
-        swap: totals.swapTotal > 0 ? (record.swap / totals.swapTotal) * 100 : 0,
-        disk: totals.diskTotal > 0 ? (record.disk / totals.diskTotal) * 100 : 0,
+        ram: totals.ramTotal > 0 ? (record.ram / totals.ramTotal) * 100 : null,
+        swap: totals.swapTotal > 0 ? (record.swap / totals.swapTotal) * 100 : null,
+        disk: totals.diskTotal > 0 ? (record.disk / totals.diskTotal) * 100 : null,
         netIn: record.net_in,
         netOut: record.net_out,
         connections: record.connections,
@@ -439,7 +468,7 @@ export function LoadChart({
     });
     const sampled = downsamplePoints(rawPoints, getHistoryRenderLimit(hours));
     const filled = fillMissingMetricPoints(sampled);
-    return interpolateMetricGaps(filled, LOAD_INTERPOLATE_KEYS) as ChartPoint[];
+    return interpolateMetricGaps(filled, LOAD_METRIC_KEYS) as ChartPoint[];
   }, [historyRecords, hours, totalFallbacks]);
 
   const points = useMemo<ChartPoint[]>(() => {
@@ -456,7 +485,8 @@ export function LoadChart({
   }, [historyPoints, isRealtime, realtimePoints]);
 
   const rangeSummary = formatRangeSummary(hours);
-  const latestHistoryRecord = data?.records[data.records.length - 1];
+  // API 各回退路径不保证返回顺序,最新值必须取自按时间排好序的 historyRecords。
+  const latestHistoryRecord = historyRecords[historyRecords.length - 1]?.record;
   const latestHistoryTotals = latestHistoryRecord
     ? resolveLoadRecordTotals(latestHistoryRecord, totalFallbacks)
     : null;
@@ -480,6 +510,33 @@ export function LoadChart({
         ? null
         : historyCoverageLabel(data, points[0]?.time, points[points.length - 1]?.time),
     [data, isRealtime, points],
+  );
+  const networkTotalDownText =
+    isRealtime && node
+      ? formatBytes(node.trafficDown)
+      : latestHistoryRecord
+        ? formatBytes(latestHistoryRecord.net_total_down ?? 0)
+        : "—";
+  const networkTotalUpText =
+    isRealtime && node
+      ? formatBytes(node.trafficUp)
+      : latestHistoryRecord
+        ? formatBytes(latestHistoryRecord.net_total_up ?? 0)
+        : "—";
+  const networkNote = useMemo(
+    () => (
+      <span className="instance-overview-multi">
+        <span className="inline-flex items-center gap-1">
+          <ArrowDown size={11} />
+          {networkTotalDownText}
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <ArrowUp size={11} />
+          {networkTotalUpText}
+        </span>
+      </span>
+    ),
+    [networkTotalDownText, networkTotalUpText],
   );
 
   if (isLoading) {
@@ -548,13 +605,15 @@ export function LoadChart({
     >
       <div className="instance-chart-grid">
         <ChartCard
-          icon={<Cpu size={13} />}
+          icon={CPU_ICON}
           title="CPU"
           uuid={uuid}
           value={
             isRealtime && node
               ? `${node.cpuPct.toFixed(2)}%`
-              : `${(points[points.length - 1]?.cpu ?? 0).toFixed(2)}%`
+              : latestHistoryRecord && Number.isFinite(latestHistoryRecord.cpu)
+                ? `${latestHistoryRecord.cpu.toFixed(2)}%`
+                : "—"
           }
           note="使用率"
           points={points}
@@ -568,7 +627,7 @@ export function LoadChart({
           xRange={requestedXRange}
         />
         <ChartCard
-          icon={<MemoryStick size={13} />}
+          icon={MEMORY_ICON}
           title="内存"
           uuid={uuid}
           value={
@@ -598,7 +657,7 @@ export function LoadChart({
           xRange={requestedXRange}
         />
         <ChartCard
-          icon={<HardDrive size={13} />}
+          icon={DISK_ICON}
           title="磁盘"
           uuid={uuid}
           value={
@@ -620,22 +679,17 @@ export function LoadChart({
           xRange={requestedXRange}
         />
         <ChartCard
-          icon={<Network size={13} />}
+          icon={NETWORK_ICON}
           title="网络"
           uuid={uuid}
           value={
             isRealtime && node
               ? `${formatTrafficRateLabel(node.netDown)} / ${formatTrafficRateLabel(node.netUp)}`
-              : data?.records.length
-                ? `${formatTrafficRateLabel(data.records[data.records.length - 1]?.net_in ?? 0)} / ${formatTrafficRateLabel(data.records[data.records.length - 1]?.net_out ?? 0)}`
+              : latestHistoryRecord
+                ? `${formatTrafficRateLabel(latestHistoryRecord.net_in ?? 0)} / ${formatTrafficRateLabel(latestHistoryRecord.net_out ?? 0)}`
                 : "—"
           }
-          note={
-            <span className="instance-overview-multi">
-              <span className="inline-flex items-center gap-1"><ArrowDown size={11} />{isRealtime && node ? formatBytes(node.trafficDown) : data?.records.length ? formatBytes(data.records[data.records.length - 1]?.net_total_down ?? 0) : "—"}</span>
-              <span className="inline-flex items-center gap-1"><ArrowUp size={11} />{isRealtime && node ? formatBytes(node.trafficUp) : data?.records.length ? formatBytes(data.records[data.records.length - 1]?.net_total_up ?? 0) : "—"}</span>
-            </span>
-          }
+          note={networkNote}
           points={points}
           keys={NETWORK_KEYS}
           colors={NETWORK_COLORS}
@@ -647,14 +701,14 @@ export function LoadChart({
           xRange={requestedXRange}
         />
         <ChartCard
-          icon={<Workflow size={13} />}
+          icon={CONNECTION_ICON}
           title="连接数"
           uuid={uuid}
           value={
             isRealtime && node
               ? `TCP ${node.connectionsTcp} / UDP ${node.connectionsUdp}`
-              : data?.records.length
-                ? `TCP ${Math.round(data.records[data.records.length - 1]?.connections ?? 0)} / UDP ${Math.round(data.records[data.records.length - 1]?.connections_udp ?? 0)}`
+              : latestHistoryRecord
+                ? `TCP ${Math.round(latestHistoryRecord.connections ?? 0)} / UDP ${Math.round(latestHistoryRecord.connections_udp ?? 0)}`
                 : "—"
           }
           note="连接"
@@ -668,21 +722,21 @@ export function LoadChart({
           xRange={requestedXRange}
         />
         <ChartCard
-          icon={<Gauge size={13} />}
+          icon={PROCESS_ICON}
           title="进程"
           uuid={uuid}
           value={
             isRealtime && node
               ? node.process.toString()
-              : data?.records.length
-                ? Math.round(data.records[data.records.length - 1]?.process ?? 0).toString()
+              : latestHistoryRecord
+                ? Math.round(latestHistoryRecord.process ?? 0).toString()
                 : "—"
           }
           note={
             isRealtime && node
               ? `负载 ${node.load1.toFixed(2)} | ${node.load5.toFixed(2)} | ${node.load15.toFixed(2)}`
-              : data?.records.length
-                ? `负载 ${(data.records[data.records.length - 1]?.load ?? 0).toFixed(2)}`
+              : latestHistoryRecord
+                ? `负载 ${(latestHistoryRecord.load ?? 0).toFixed(2)}`
                 : "—"
           }
           points={points}
